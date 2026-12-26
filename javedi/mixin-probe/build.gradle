@@ -1,0 +1,54 @@
+repositories {
+  maven { url = 'https://maven.fabricmc.net/' }
+}
+
+dependencies {
+  implementation 'net.fabricmc:sponge-mixin:0.17.5+mixin.0.8.7'
+}
+
+sourceSets {
+  mod {
+    compileClasspath += configurations.runtimeClasspath
+  }
+}
+
+tasks.withType(JavaCompile).configureEach {
+  options.release = 25
+  options.compilerArgs += ['-proc:none']
+}
+
+tasks.register('modJar', Jar) {
+  archiveFileName = 'hello-mixin-mod.jar'
+  from sourceSets.mod.output
+}
+
+processResources {
+  dependsOn tasks.named('modJar')
+  from(tasks.named('modJar').flatMap { it.archiveFile }) {
+    into 'mods'
+  }
+}
+
+tasks.register('fatJar', Jar) {
+  dependsOn classes
+  archiveFileName = 'mixin-probe.jar'
+  duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+  manifest { attributes 'Main-Class': 'org.javedi.probe.launch.ProbeLauncher' }
+  from sourceSets.main.output
+  from({ configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }) {
+    exclude 'META-INF/MANIFEST.MF', 'META-INF/*.SF', 'META-INF/*.RSA', 'META-INF/*.DSA'
+    exclude 'META-INF/services/org.spongepowered.asm.service.IMixinService'
+    exclude 'META-INF/services/org.spongepowered.asm.service.IMixinServiceBootstrap'
+    exclude 'META-INF/services/org.spongepowered.asm.service.IGlobalPropertyService'
+    exclude 'META-INF/services/javax.annotation.processing.Processor'
+  }
+}
+
+tasks.register('verifyMixin', JavaExec) {
+  dependsOn tasks.named('fatJar')
+  classpath = files(tasks.named('fatJar').flatMap { it.archiveFile })
+  mainClass = 'org.javedi.probe.launch.ProbeLauncher'
+}
+
+check.dependsOn tasks.named('verifyMixin')
+assemble.dependsOn tasks.named('fatJar')

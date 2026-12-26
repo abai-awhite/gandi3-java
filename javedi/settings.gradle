@@ -1,0 +1,10 @@
+plugins {
+  // Applies the foojay-resolver plugin to allow automatic download of JDKs.
+  id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
+}
+// A list of which subprojects to load as part of the same larger project.
+// You can remove Strings from the list and reload the Gradle project
+// if you want to temporarily disable a subproject.
+// The GWT template cannot compile the desktop runtime's Java 25 and Batik APIs.
+// The Gandi web editor remains a separate project in sourse/gandi3-main.
+include 'lwjgl3', 'server', 'core', 'mixin-probe'
