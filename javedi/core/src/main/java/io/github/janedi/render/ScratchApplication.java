@@ -16,17 +16,15 @@ import java.util.HashMap;
 import java.util.Map;
 
 public final class ScratchApplication extends ApplicationAdapter {
-    /** 逻辑 tick：每秒 32 次 VM 步进；渲染帧率独立为 60fps。 */
-    public static final int TICKS_PER_SECOND = TickClock.TICKS_PER_SECOND;
-    public static final int RENDER_FRAMES_PER_SECOND = TickClock.RENDER_FRAMES_PER_SECOND;
-    public static final float FIXED_DELTA = TickClock.TICK_SECONDS;
+    /** 渲染帧按 60fps 推进；VM 步进频率来自作品帧率（默认 30fps，0 表示跟随屏幕刷新）。 */
+    public static final int RENDER_FRAMES_PER_SECOND = FrameLoop.RENDER_FRAMES_PER_SECOND;
 
     private final Sb3Project project;
     private final Vm vm;
     private final int frameLimit;
     private final Path screenshot;
     private final Map<Integer, String> pressedKeys = new HashMap<>();
-    private final TickClock clock = new TickClock();
+    private final FrameLoop frameLoop;
     private StageRenderer renderer;
     private boolean draggingSlider;
     private int frames;
@@ -37,6 +35,8 @@ public final class ScratchApplication extends ApplicationAdapter {
         this.vm = vm;
         this.frameLimit = frameLimit;
         this.screenshot = screenshot;
+        this.frameLoop = new FrameLoop(project.framerate);
+        vm.setFramerate(project.framerate);
     }
 
     @Override
@@ -111,11 +111,12 @@ public final class ScratchApplication extends ApplicationAdapter {
 
     @Override
     public void render() {
-        // 渲染帧恒为 60fps；限帧模式用固定 1/60 秒时间步保证可复现。
+        // 与 Gandi FrameLoop 一致：每次渲染刷新按累计时间补跑若干逻辑步，只绘制一次；
+        // 限帧模式用固定 1/60 秒渲染帧时长保证可复现。
         double elapsed = frameLimit > 0
-            ? TickClock.FRAME_SECONDS
+            ? FrameLoop.RENDER_FRAME_SECONDS
             : Math.min(Gdx.graphics.getDeltaTime(), 0.25);
-        clock.advance(elapsed, () -> vm.step(TickClock.TICK_SECONDS));
+        frameLoop.advance(elapsed, () -> vm.step((float) frameLoop.stepSeconds()));
         renderer.render();
         frames++;
         if (screenshot != null && frames == (frameLimit > 0 ? frameLimit : 1)) {

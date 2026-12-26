@@ -83,10 +83,13 @@ class VmTest {
         assertTrue(project.targets.get(0).visible);
     }
     @Test void budgetExhaustionResumesAndOtherScriptsRun() throws Exception {
+        // 非视觉的重复循环不请求重绘：一个逻辑步内调度器应多轮执行直到时间预算用完，
+        // 其它脚本在同一轮里照常运行，状态跨逻辑步保留。
         Sb3Project project = Sb3Project.load(zip("""
-        {"targets":[{"blocks":{
-          "hat":{"opcode":"event_whenflagclicked","next":"move"},
-          "move":{"opcode":"motion_changexby","next":"move","inputs":{"DX":[1,[4,"1"]]}},
+        {"targets":[{"variables":{"v":["n",0]},"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"loop"},
+          "loop":{"opcode":"control_forever","next":null,"inputs":{"SUBSTACK":[2,"inc"]}},
+          "inc":{"opcode":"data_changevariableby","inputs":{"VALUE":[1,[4,"1"]]},"fields":{"VARIABLE":["n","v"]}},
           "second":{"opcode":"event_whenflagclicked","next":"hide"},
           "hide":{"opcode":"looks_hide","next":null}
         }}]}
@@ -94,11 +97,13 @@ class VmTest {
         Vm vm = new Vm(project);
         vm.greenFlag();
         vm.step(0);
-        float first = project.targets.get(0).x;
-        assertTrue(first > 0 && first <= 10000);
+        double first = ((Number) project.targets.get(0).variables.get("v").value).doubleValue();
+        assertTrue(first > 1, "一个逻辑步应在一个时间预算内多轮执行循环，实际 " + first);
         assertFalse(project.targets.get(0).visible);
         vm.step(0);
-        assertTrue(project.targets.get(0).x > first);
+        double second = ((Number) project.targets.get(0).variables.get("v").value).doubleValue();
+        assertTrue(second > first, "下一逻辑步应继续累加");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
     }
     @Test void resolvesStageVariablesAndObscuredShadows() throws Exception {
         Sb3Project project = Sb3Project.load(zip("""
@@ -130,13 +135,13 @@ class VmTest {
         Vm vm = new Vm(project);
         vm.keyDown("space");
         vm.keyDown("space");
+        // 对齐 Gandi：按键边沿只触发一次，广播启动的接收脚本在同一步即被调度。
         vm.step(0);
-        assertEquals(0, project.targets.get(0).x, 0.001);
+        assertEquals(1, project.targets.get(0).x, 0.001);
         vm.step(0);
         assertEquals(1, project.targets.get(0).x, 0.001);
         vm.keyUp("space");
         vm.keyDown("space");
-        vm.step(0);
         vm.step(0);
         assertEquals(2, project.targets.get(0).x, 0.001);
     }
@@ -718,6 +723,91 @@ class VmTest {
         vm.step(0);
         assertEquals(30000, project.targets.get(0).x, 0.001);
         assertFalse(project.targets.get(0).visible);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void broadcastAndWaitBlocksUntilStartedScriptsFinish() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"bw"},
+          "bw":{"opcode":"event_broadcastandwait","next":"hide",
+                "inputs":{"BROADCAST_INPUT":[1,[11,"go","msg-id"]]}},
+          "hide":{"opcode":"looks_hide"},
+          "receiver":{"opcode":"event_whenbroadcastreceived","next":"wait",
+                      "fields":{"BROADCAST_OPTION":["go","msg-id"]}},
+          "wait":{"opcode":"control_wait","next":"move","inputs":{"DURATION":[1,[4,"1"]]}},
+          "move":{"opcode":"motion_changexby","inputs":{"DX":[1,[4,"7"]]}}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertTrue(project.targets.get(0).visible, "广播并等待应阻塞到子脚本完成");
+        assertEquals(0, project.targets.get(0).x, 0.001);
+        vm.step(1.0f);
+        assertEquals(7, project.targets.get(0).x, 0.001);
+        assertTrue(project.targets.get(0).visible);
+        // 子脚本移动请求重绘，按 Gandi redrawRequested 本步收束，父线程在下一逻辑步继续。
+        vm.step(0);
+        assertFalse(project.targets.get(0).visible, "子脚本等待结束后应继续执行隐藏");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void broadcastAndWaitWithNoReceiverContinuesImmediately() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"bw"},
+          "bw":{"opcode":"event_broadcastandwait","next":"hide",
+                "inputs":{"BROADCAST_INPUT":[1,[11,"nobody","msg-id"]]}},
+          "hide":{"opcode":"looks_hide"}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertFalse(project.targets.get(0).visible);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void timerAndGlideFollowStepClock() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"costumes":[{"name":"a","assetId":"a","dataFormat":"svg"}],"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"glide"},
+          "glide":{"opcode":"motion_glidesecstoxy","next":"save","inputs":{"SECS":[1,[4,"2"]],"X":[1,[4,"100"]],"Y":[1,[4,"50"]]}},
+          "save":{"opcode":"data_setvariableto","inputs":{"VALUE":[2,"elapsed"]},"fields":{"VARIABLE":["t","t-id"]}},
+          "elapsed":{"opcode":"sensing_timer"}
+        },"variables":{"t-id":["t",0]}}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        var sprite = project.targets.get(0);
+        vm.step(1.0f);
+        assertEquals(50, sprite.x, 0.001);
+        assertEquals(25, sprite.y, 0.001);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+        vm.step(1.0f);
+        assertEquals(100, sprite.x, 0.001);
+        assertEquals(50, sprite.y, 0.001);
+        assertEquals(2.0, ((Number) sprite.variables.get("t-id").value).doubleValue(), 0.001);
+    }
+
+    @Test void backdropSwitchTriggersHatAndReportsName() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"isStage":true,"costumes":[{"name":"a","assetId":"a","dataFormat":"svg"},
+          {"name":"b","assetId":"b","dataFormat":"svg"}],"blocks":{
+          "stageHat":{"opcode":"event_whenflagclicked","next":"switch"},
+          "switch":{"opcode":"looks_nextbackdrop"}
+        }},{"name":"s","isStage":false,"visible":true,"blocks":{
+          "bgHat":{"opcode":"event_whenbackdropswitchesto","next":"hide",
+                   "fields":{"BACKDROP":["b",null]}},
+          "hide":{"opcode":"looks_hide"}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertEquals(1, project.targets.get(0).currentCostume);
+        assertFalse(project.targets.get(1).visible, "切换背景应触发对应名字的背景切换帽");
         assertTrue(vm.unsupportedOpcodes.isEmpty());
     }
 

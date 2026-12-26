@@ -34,6 +34,20 @@ class StageSizeTest {
     }
 
     @Test
+    void readsProjectFramerateAndRuntimeOptionsFromConfigComment() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+            {"targets":[{"isStage":true,"name":"Stage","comments":{
+              "cfg":{"text":"Configuration for project\\n{\\"framerate\\":60,\\"turbo\\":true,\\"interpolation\\":true,\\"width\\":640} // _twconfig_"}
+            },"blocks":{}}]}
+            """));
+        assertEquals(60, project.framerate);
+        assertTrue(project.turbo);
+        assertTrue(project.interpolation);
+        assertEquals(640, project.stageWidth);
+        assertEquals(30, Sb3Project.load(zip("{\"targets\":[{\"isStage\":true,\"blocks\":{}}]}")).framerate);
+    }
+
+    @Test
     void penDrawsAcross1096ColumnStageNotOnlyFirst480() throws Exception {
         Sb3Project project = Sb3Project.load(zip("""
             {"targets":[

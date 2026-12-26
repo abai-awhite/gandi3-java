@@ -8,7 +8,7 @@ import com.badlogic.gdx.scenes.scene2d.utils.UIUtils;
 import com.badlogic.gdx.utils.GdxRuntimeException;
 import com.badlogic.gdx.utils.JsonWriter;
 import io.github.janedi.render.ScratchApplication;
-import io.github.janedi.render.TickClock;
+import io.github.janedi.render.FrameLoop;
 import io.github.janedi.runtime.ExtensionLoader;
 import io.github.janedi.runtime.Sb3Project;
 import io.github.janedi.runtime.Vm;
@@ -26,7 +26,7 @@ public final class Lwjgl3Launcher {
           java -jar javedi.jar [项目.sb3] [--extensions 扩展目录] --headless (--frames N | --ticks N) [--state]
           java -jar javedi.jar --pack 项目.sb3 输出.jar [--extensions 扩展目录]
         省略项目路径时，使用 JAR 内嵌的 SB3 项目。扩展目录中放置实现 BlockExtension 的扩展 JAR。
-        --frames 为 60fps 渲染帧数，--ticks 为 32Hz 逻辑 tick 数。
+        --frames 为 60fps 渲染帧数，逻辑步按作品帧率推进（默认 30fps，0 为跟随刷新）；--ticks 为精确逻辑步数。
         """;
 
     public static void main(String[] args) {
@@ -75,12 +75,13 @@ public final class Lwjgl3Launcher {
     private static void runProject(Options options, Sb3Project project, Vm vm, String[] rawArgs) {
         if (options.headless()) {
             vm.greenFlag();
-            Runnable tick = () -> vm.step(TickClock.TICK_SECONDS);
             if (options.ticks() > 0) {
-                for (int i = 0; i < options.ticks(); i++) tick.run();
+                float delta = (float) (1.0 / (project.framerate == 0 ? 60 : project.framerate));
+                for (int i = 0; i < options.ticks(); i++) vm.step(delta);
             } else {
-                TickClock clock = new TickClock();
-                for (int i = 0; i < options.frames(); i++) clock.advance(TickClock.FRAME_SECONDS, tick);
+                FrameLoop loop = new FrameLoop(project.framerate);
+                Runnable step = () -> vm.step((float) loop.stepSeconds());
+                for (int i = 0; i < options.frames(); i++) loop.advance(FrameLoop.RENDER_FRAME_SECONDS, step);
             }
         } else {
             if (StartupHelper.startNewJvmIfRequired(rawArgs)) return;

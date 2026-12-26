@@ -33,6 +33,10 @@ public final class Sb3Project {
     public final List<Monitor> monitors = new ArrayList<>();
     public int stageWidth = 480;
     public int stageHeight = 360;
+    /** 作品帧率（VM 每秒步数）；0 表示跟随屏幕刷新，默认 30。 */
+    public int framerate = 30;
+    public boolean turbo = false;
+    public boolean interpolation = false;
     private final Map<String, byte[]> assets = new LinkedHashMap<>();
 
     public static Sb3Project load(Path path) throws IOException {
@@ -86,6 +90,12 @@ public final class Sb3Project {
             int[] dimensions = stageSize(root);
             project.stageWidth = dimensions[0];
             project.stageHeight = dimensions[1];
+            JsonValue options = projectOptions(root);
+            project.framerate = frameRate(options);
+            if (options != null) {
+                project.turbo = options.getBoolean("turbo", false);
+                project.interpolation = options.getBoolean("interpolation", false);
+            }
             for (JsonValue target : targets) {
                 project.targets.add(new Target(target));
             }
@@ -114,6 +124,21 @@ public final class Sb3Project {
             height = dimension(options.get("height"), height);
         }
         return new int[]{width, height};
+    }
+
+    private static int frameRate(JsonValue options) {
+        if (options == null) return 30;
+        JsonValue value = options.get("framerate");
+        if (value == null || value.isNull()) return 30;
+        try {
+            double number = value.isNumber() ? value.asDouble() : Double.parseDouble(value.asString().trim());
+            if (!Double.isFinite(number)) return 30;
+            if (number > 250) number = 250;
+            if (number < 0) number = 1;
+            return (int) Math.round(number);
+        } catch (RuntimeException invalid) {
+            return 30;
+        }
     }
 
     private static JsonValue projectOptions(JsonValue root) {

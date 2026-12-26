@@ -6,6 +6,7 @@ import com.badlogic.gdx.utils.JsonValue;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -17,7 +18,6 @@ import java.util.Random;
 import java.util.Set;
 
 public final class Vm {
-    private static final int BUDGET = 10000;
     /** 按下后指针移动超过该舞台距离即视为拖动，松开时不再触发点击帽。 */
     private static final double DRAG_THRESHOLD = 2.0;
     /** 对齐 Gandi Sequencer.WARP_TIME：warp 线程单次运行最多占用 500ms。 */
@@ -32,6 +32,17 @@ public final class Vm {
     private final PenExtension pen;
     private final ScratchGeometry geometry;
     private final CollisionShapes collisionShapes;
+    /** 当前作品帧率对应的单步时长（秒）；WORK_TIME = 0.75 × 单步时长，对齐 Gandi Sequencer。 */
+    private double stepSeconds = 1.0 / 30.0;
+    private boolean turboMode;
+    private double currentMs;
+    /** 本逻辑步开始时的时钟，供滑行等积木以步起点计算插值。 */
+    private double stepStartMs;
+    private double timerStartMs;
+    private long stepCounter;
+    /** 本逻辑步内新启动线程计数，确保同一步新触发的帽子能被调度到。 */
+    private long spawnCounter;
+    private boolean redrawRequested;
     private int evaluationBudget;
     private double mouseX;
     private double mouseY;
@@ -43,7 +54,13 @@ public final class Vm {
 
     private static final class Frame {
         String next;
+        /** 当前正在执行的积木 id，供让出型积木（如广播并等待）重新检查自身。 */
+        String current;
         String body;
+        /** 跨让出保存的积木执行状态（glide 等），按积木 id 索引。 */
+        Map<String, Object> scratch;
+        /** event_broadcastandwait 当前等待的子线程；null 表示尚未启动。 */
+        List<ThreadState> broadcastChildren;
         int remaining;
         boolean forever;
         boolean loop;
@@ -65,13 +82,37 @@ public final class Vm {
             parameters = parent.parameters;
             warp = parent.warp;
         }
+
+        Object scratch(String id) {
+            return scratch == null ? null : scratch.get(id);
+        }
+
+        void scratch(String id, Object value) {
+            if (scratch == null) scratch = new HashMap<>();
+            scratch.put(id, value);
+        }
+    }
+
+    private enum ThreadStatus {
+        /** 正常执行；stepThread 返回后保持此状态即对应 Gandi STATUS_YIELD（同一逻辑步下一轮重跑）。 */
+        RUNNING,
+        /** 对齐 Gandi STATUS_YIELD_TICK：让出到下一逻辑步。 */
+        YIELD_TICK,
+        DONE
     }
 
     private static final class ThreadState {
         final Sb3Project.Target target;
         final String hatOpcode;
         final Deque<Frame> stack = new ArrayDeque<>();
-        double wait;
+        /** wait 积木的绝对截止时刻（runtime 毫秒）；NaN 表示未在等待。 */
+        double waitUntilMs = Double.NaN;
+        /** 发起等待的逻辑步编号，保证本步剩余轮次不再调度该线程。 */
+        long waitStep = -1;
+        /** YIELD_TICK 在线程被重新排入下一逻辑步前不再执行。 */
+        ThreadStatus status = ThreadStatus.RUNNING;
+        /** execute 显式要求让出后仍在同一逻辑步的下一轮继续（Gandi STATUS_YIELD）。 */
+        boolean yieldSameStep;
         boolean stopped;
 
         ThreadState(Sb3Project.Target target, String next, String hatOpcode) {
@@ -89,6 +130,27 @@ public final class Vm {
         new StringsExtension(extensions);
         new ComparisonsExtension(extensions);
         new CoreBlocksExtension(extensions, this);
+        setFramerate(project.framerate);
+        setTurboMode(project.turbo);
+    }
+
+    /** 对齐 Gandi Runtime.setFramerate：0 表示跟随屏幕刷新（按 60Hz 步长）。 */
+    public void setFramerate(int framerate) {
+        if (framerate > 250) framerate = 250;
+        if (framerate < 0) framerate = 1;
+        stepSeconds = framerate == 0 ? 1.0 / 60.0 : 1.0 / framerate;
+    }
+
+    public void setTurboMode(boolean turboMode) {
+        this.turboMode = turboMode;
+    }
+
+    public boolean turboMode() {
+        return turboMode;
+    }
+
+    public double currentStepSeconds() {
+        return stepSeconds;
     }
 
     public BlockRegistry extensions() {
@@ -211,6 +273,7 @@ public final class Vm {
         keys.clear();
         mousePressTarget = null;
         mouseDragged = false;
+        timerStartMs = currentMs;
         unsupportedOpcodes.clear();
         for (Sb3Project.Target target : project.targets) {
             target.reset();
@@ -237,7 +300,8 @@ public final class Vm {
         startHats(opcode, value, null, false);
     }
 
-    private void startHats(String opcode, String value, Sb3Project.Target only, boolean restart) {
+    private List<ThreadState> startHats(String opcode, String value, Sb3Project.Target only, boolean restart) {
+        List<ThreadState> started = new ArrayList<>();
         for (Sb3Project.Target target : project.targets) {
             if (only != null && target != only) {
                 continue;
@@ -247,7 +311,9 @@ public final class Vm {
                 if (!opcode.equals(block.getString("opcode", ""))) {
                     continue;
                 }
-                String fieldName = opcode.equals("event_whenkeypressed") ? "KEY_OPTION" : "BROADCAST_OPTION";
+                String fieldName = opcode.equals("event_whenkeypressed") ? "KEY_OPTION"
+                    : opcode.equals("event_whenbackdropswitchesto") ? "BACKDROP"
+                    : "BROADCAST_OPTION";
                 String option = field(block, fieldName, 0);
                 boolean anyKey = opcode.equals("event_whenkeypressed") && option.equalsIgnoreCase("any");
                 if (value != null && !option.equalsIgnoreCase(value) && !anyKey) {
@@ -259,93 +325,176 @@ public final class Vm {
                         threads.removeIf(thread -> thread.target == target && opcode.equals(thread.hatOpcode));
                         cleared = true;
                     }
-                    threads.add(new ThreadState(target, next, opcode));
+                    ThreadState created = new ThreadState(target, next, opcode);
+                    threads.add(created);
+                    started.add(created);
+                    spawnCounter++;
                 }
             }
         }
+        return started;
     }
 
     public void step(float delta) {
         if (!Float.isFinite(delta) || delta < 0) {
             throw new IllegalArgumentException("delta must be finite and non-negative");
         }
-        int budget = BUDGET;
-        int scheduled = threads.size();
-        for (int index = 0; index < scheduled && budget > 0; index++) {
-            ThreadState thread = threads.get(index);
-            if (thread.wait > 0) {
-                thread.wait -= delta;
-                if (thread.wait > 0) {
-                    continue;
-                }
-            }
-            int threadBudget = Math.max(1, budget / (scheduled - index));
-            long warpDeadline = 0;
-            int warpOps = 0;
-            while (!thread.stopped && !thread.stack.isEmpty()) {
-                Frame frame = thread.stack.peek();
-                if (frame.warp) {
-                    if (warpOps == 0) warpDeadline = System.nanoTime() + WARP_TIME_NANOS;
-                    if ((warpOps & 0xFF) == 0
-                        && (warpOps >= WARP_SAFETY_OPS || System.nanoTime() >= warpDeadline)) break;
-                    warpOps++;
-                } else {
-                    if (budget <= 0 || threadBudget <= 0) break;
-                    budget--;
-                    threadBudget--;
-                }
-                if (thread.stack.size() > 1024) {
-                    unsupportedOpcodes.add("runtime_stack_limit");
-                    thread.stopped = true;
-                    break;
-                }
-                if (frame.next == null) {
-                    if (frame.condition != null) {
-                        if (frame.checkCondition) {
-                            evaluationBudget = 1000;
-                            if (bool(input(thread, frame.condition, "CONDITION"))) {
-                                thread.stack.pop();
-                                continue;
-                            }
-                            if (!frame.loop) {
-                                break;
-                            }
-                            frame.next = frame.body;
-                            frame.checkCondition = false;
-                            continue;
-                        }
-                        frame.checkCondition = true;
-                        if (!frame.warp) {
-                            break;
-                        }
-                        continue;
-                    }
-                    if (frame.forever || --frame.remaining > 0) {
-                        frame.next = frame.body;
-                        if (!frame.warp) {
-                            break;
-                        }
-                        continue;
-                    }
-                    thread.stack.pop();
-                    if (frame.loop && !frame.warp) {
-                        break;
-                    }
-                    continue;
-                }
-                JsonValue block = frame.blockTarget.blocks.get(frame.next);
-                if (block == null) {
-                    frame.next = null;
-                    continue;
-                }
-                frame.next = block.getString("next", null);
-                evaluationBudget = 1000;
-                if (execute(thread, block)) {
-                    break;
-                }
+        stepStartMs = currentMs;
+        currentMs += delta * 1000.0;
+        stepCounter++;
+        redrawRequested = false;
+        for (ThreadState thread : threads) {
+            if (thread.status == ThreadStatus.YIELD_TICK) {
+                thread.status = ThreadStatus.RUNNING;
             }
         }
-        threads.removeIf(thread -> thread.stopped || thread.stack.isEmpty());
+
+        // Gandi Sequencer.stepThreads：每步最多占用 0.75 × 单步时长，多轮调度所有线程；
+        // 视觉积木请求重绘后本步提前结束，或加速模式下跑满工作预算。
+        long workNanos = Math.max(1_000_000L, (long) (0.75 * stepSeconds * 1_000_000_000.0));
+        long deadline = System.nanoTime() + workNanos;
+        int passes = 0;
+        while (true) {
+            compactThreads();
+            if (threads.isEmpty()) break;
+            if (passes > 0) {
+                if (!turboMode && redrawRequested) break;
+                if (System.nanoTime() >= deadline) break;
+            }
+            int scheduled = threads.size();
+            long spawnedBefore = spawnCounter;
+            boolean timeSliced = false;
+            boolean runnable = false;
+            for (int index = 0; index < scheduled; index++) {
+                ThreadState thread = threads.get(index);
+                if (thread.stopped || thread.status == ThreadStatus.DONE
+                    || thread.status == ThreadStatus.YIELD_TICK || thread.stack.isEmpty()) {
+                    continue;
+                }
+                if (waiting(thread)) continue;
+                if (stepThread(thread, deadline)) {
+                    // 时间片用完：本轮仍继续调度其余线程，让同一轮里所有脚本至少各走一次，
+                    // 与 Gandi 在轮次边界检查 WORK_TIME 的行为一致。
+                    timeSliced = true;
+                    continue;
+                }
+                if (!thread.stopped && thread.status == ThreadStatus.RUNNING
+                    && !thread.stack.isEmpty() && !waiting(thread)) {
+                    runnable = true;
+                }
+            }
+            passes++;
+            if (timeSliced) break;
+            // 本轮新启动的帽子线程（如背景切换帽）需在下一轮调度，与 Gandi numActiveThreads 一致。
+            if (!runnable && spawnCounter == spawnedBefore) break;
+            if (!turboMode && redrawRequested) break;
+            if (System.nanoTime() >= deadline) break;
+        }
+        compactThreads();
+    }
+
+    private void compactThreads() {
+        threads.removeIf(thread -> thread.stopped || thread.status == ThreadStatus.DONE || thread.stack.isEmpty());
+    }
+
+    private boolean waiting(ThreadState thread) {
+        if (Double.isNaN(thread.waitUntilMs)) return false;
+        if (thread.waitStep == stepCounter) return true;
+        if (currentMs + 1e-9 < thread.waitUntilMs) return true;
+        thread.waitUntilMs = Double.NaN;
+        thread.waitStep = -1;
+        return false;
+    }
+
+    private void scheduleWait(ThreadState thread, double seconds) {
+        double durationMs = Math.max(0, Double.isFinite(seconds) ? seconds : 0) * 1000.0;
+        thread.waitUntilMs = currentMs + durationMs;
+        thread.waitStep = stepCounter;
+    }
+
+    /**
+     * 执行一条线程直到它让出：循环体跑完一轮、等待积木、递归自制积木让出、结束或时间片用尽。
+     * 返回 true 表示本步工作预算已用尽，调度器应结束本步、下一帧继续。
+     */
+    private boolean stepThread(ThreadState thread, long deadline) {
+        long warpDeadline = 0;
+        int warpOps = 0;
+        int ops = 0;
+        while (!thread.stopped && !thread.stack.isEmpty()) {
+            Frame frame = thread.stack.peek();
+            if (frame.warp) {
+                if (warpOps == 0) warpDeadline = System.nanoTime() + WARP_TIME_NANOS;
+                if ((warpOps & 0xFF) == 0
+                    && (warpOps >= WARP_SAFETY_OPS || System.nanoTime() >= warpDeadline)) {
+                    // warp 过程跑满 500ms 后让出一帧，下一逻辑步继续。
+                    thread.status = ThreadStatus.YIELD_TICK;
+                    return false;
+                }
+                warpOps++;
+            } else {
+                // 至少执行一块才检查全局工作预算，避免轮次末尾接手的线程还没跑就因上一条
+                // 线程耗尽的预算被跳过（Gandi 只在轮次边界判 WORK_TIME）。
+                if (ops > 0 && (ops & 0x3F) == 0 && System.nanoTime() >= deadline) return true;
+                ops++;
+            }
+            if (thread.stack.size() > 1024) {
+                unsupportedOpcodes.add("runtime_stack_limit");
+                thread.stopped = true;
+                break;
+            }
+            if (frame.next == null) {
+                if (frame.condition != null) {
+                    if (frame.checkCondition) {
+                        evaluationBudget = 1000;
+                        if (bool(input(thread, frame.condition, "CONDITION"))) {
+                            thread.stack.pop();
+                            continue;
+                        }
+                        if (!frame.loop) {
+                            break;
+                        }
+                        frame.next = frame.body;
+                        frame.checkCondition = false;
+                        continue;
+                    }
+                    frame.checkCondition = true;
+                    if (!frame.warp) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (frame.forever || --frame.remaining > 0) {
+                    frame.next = frame.body;
+                    if (!frame.warp) {
+                        return false;
+                    }
+                    continue;
+                }
+                thread.stack.pop();
+                if (frame.loop && !frame.warp) {
+                    return false;
+                }
+                continue;
+            }
+            JsonValue block = frame.blockTarget.blocks.get(frame.next);
+            if (block == null) {
+                frame.next = null;
+                continue;
+            }
+            frame.current = frame.next;
+            frame.next = block.getString("next", null);
+            evaluationBudget = 1000;
+            if (execute(thread, block)) {
+                if (thread.yieldSameStep) {
+                    // 对齐 Gandi STATUS_YIELD：同一逻辑步下一轮继续（warp 内立即重跑）。
+                    thread.yieldSameStep = false;
+                } else if (Double.isNaN(thread.waitUntilMs)) {
+                    thread.status = ThreadStatus.YIELD_TICK;
+                }
+                return false;
+            }
+        }
+        return false;
     }
 
     private boolean execute(ThreadState thread, JsonValue block) {
@@ -370,16 +519,30 @@ public final class Vm {
             case "motion_setx" -> target.x = (float) num(input(thread, block, "X"));
             case "motion_changeyby" -> target.y += (float) num(input(thread, block, "DY"));
             case "motion_sety" -> target.y = (float) num(input(thread, block, "Y"));
-            case "looks_show" -> target.visible = true;
+            case "looks_show" -> {
+                target.visible = true;
+                // Gandi RenderedTarget.setVisible：只有变为可见时才 requestRedraw。
+                if (target.visible && !target.isStage) redrawRequested = true;
+            }
             case "looks_hide" -> target.visible = false;
-            case "looks_setsizeto" -> target.size = (float) Math.max(0, num(input(thread, block, "SIZE")));
-            case "looks_changesizeby" -> target.size = (float) Math.max(0, target.size + num(input(thread, block, "CHANGE")));
+            case "looks_setsizeto" -> {
+                target.size = (float) Math.max(0, num(input(thread, block, "SIZE")));
+                if (target.visible && !target.isStage) redrawRequested = true;
+            }
+            case "looks_changesizeby" -> {
+                target.size = (float) Math.max(0, target.size + num(input(thread, block, "CHANGE")));
+                if (target.visible && !target.isStage) redrawRequested = true;
+            }
             case "looks_nextcostume" -> {
                 if (!target.costumes.isEmpty()) {
                     target.currentCostume = Math.floorMod(target.currentCostume + 1, target.costumes.size());
+                    if (target.visible) redrawRequested = true;
                 }
             }
-            case "looks_switchcostumeto" -> costume(target, input(thread, block, "COSTUME"));
+            case "looks_switchcostumeto" -> {
+                costume(target, input(thread, block, "COSTUME"));
+                if (target.visible) redrawRequested = true;
+            }
             case "data_setvariableto", "data_changevariableby" -> {
                 Sb3Project.Variable variable = variable(target, field(block, "VARIABLE", 1), field(block, "VARIABLE", 0));
                 if (variable != null) {
@@ -388,7 +551,60 @@ public final class Vm {
                 }
             }
             case "control_wait" -> {
-                thread.wait = Math.max(0, num(input(thread, block, "DURATION")));
+                scheduleWait(thread, Math.max(0, num(input(thread, block, "DURATION"))));
+                // Gandi control_wait 初始化计时器时 requestRedraw。
+                redrawRequested = true;
+                return true;
+            }
+            case "sensing_resettimer" -> timerStartMs = currentMs;
+            case "looks_switchbackdropto", "looks_nextbackdrop" -> {
+                Sb3Project.Target stage = stage();
+                if (stage != null && !stage.costumes.isEmpty()) {
+                    Object value = opcode.equals("looks_nextbackdrop")
+                        ? stage.currentCostume + 2
+                        : input(thread, block, "BACKDROP");
+                    setBackdrop(stage, value);
+                }
+            }
+            case "motion_glidesecstoxy" -> {
+                Frame frame = thread.stack.peek();
+                @SuppressWarnings("unchecked")
+                Map<String, Object> state = (Map<String, Object>) frame.scratch(frame.current);
+                double secs = num(input(thread, block, "SECS"));
+                double endX = num(input(thread, block, "X"));
+                double endY = num(input(thread, block, "Y"));
+                if (state == null) {
+                    state = new java.util.HashMap<>();
+                    state.put("startMs", stepStartMs);
+                    state.put("fromX", (double) target.x);
+                    state.put("fromY", (double) target.y);
+                    double durationMs = Math.max(0, secs) * 1000.0;
+                    state.put("durationMs", durationMs);
+                    frame.scratch(frame.current, state);
+                    if (durationMs == 0.0 || target.isStage) {
+                        if (!target.isStage) {
+                            target.x = (float) endX;
+                            target.y = (float) endY;
+                        }
+                        frame.scratch(frame.current, null);
+                        return false;
+                    }
+                }
+                double durationMs = (double) state.get("durationMs");
+                double elapsed = currentMs - (double) state.get("startMs");
+                double frac = durationMs > 0 ? Math.min(1.0, Math.max(0.0, elapsed / durationMs)) : 1.0;
+                double fromX = (double) state.get("fromX");
+                double fromY = (double) state.get("fromY");
+                target.x = (float) (fromX + frac * (endX - fromX));
+                target.y = (float) (fromY + frac * (endY - fromY));
+                if (!target.isStage && target.visible) redrawRequested = true;
+                if (frac >= 1.0) {
+                    frame.scratch(frame.current, null);
+                    return false;
+                }
+                // Gandi motion.glide 调用 util.yield()，同一逻辑步多轮继续插值直到时间到。
+                frame.next = frame.current;
+                thread.yieldSameStep = true;
                 return true;
             }
             case "procedures_call" -> {
@@ -445,6 +661,43 @@ public final class Vm {
                 }
             }
             case "event_broadcast" -> broadcast(String.valueOf(input(thread, block, "BROADCAST_INPUT")));
+            case "event_broadcastandwait" -> {
+                String message = String.valueOf(input(thread, block, "BROADCAST_INPUT"));
+                Frame frame = thread.stack.peek();
+                if (frame.broadcastChildren == null) {
+                    frame.broadcastChildren = startHats("event_whenbroadcastreceived", message, null, true);
+                    // Gandi Scratch3EventBlocks.broadcastAndWait：无接收脚本则直接继续；
+                    // 刚启动的子线程一律先让出一步再检查是否结束。
+                    if (frame.broadcastChildren.isEmpty()) {
+                        frame.broadcastChildren = List.of();
+                    } else {
+                        frame.next = frame.current;
+                        thread.yieldSameStep = true;
+                        return true;
+                    }
+                }
+                boolean waiting = false;
+                boolean allStalled = !frame.broadcastChildren.isEmpty();
+                for (ThreadState child : frame.broadcastChildren) {
+                    if (child.stopped || child.status == ThreadStatus.DONE || child.stack.isEmpty()
+                        || !threads.contains(child)) {
+                        continue;
+                    }
+                    waiting = true;
+                    // 子线程在本逻辑步已无法再推进（YIELD_TICK 或计时器等待）时，
+                    // 父线程直接让出到下一逻辑步；否则在同一逻辑步多轮检查。
+                    boolean stalled = child.status == ThreadStatus.YIELD_TICK
+                        || (!Double.isNaN(child.waitUntilMs)
+                            && (child.waitStep == stepCounter || currentMs + 1e-9 < child.waitUntilMs));
+                    if (!stalled) allStalled = false;
+                }
+                if (waiting) {
+                    frame.next = frame.current;
+                    thread.yieldSameStep = !allStalled;
+                    return true;
+                }
+                frame.broadcastChildren = null;
+            }
             default -> {
                 BlockRegistry.Command command = extensions.command(opcode);
                 if (command == null) {
@@ -453,16 +706,29 @@ public final class Vm {
                     var context = new BlockRegistry.Context(project, target, block,
                         name -> input(thread, block, name));
                     command.execute(context);
-                    if (target.x != oldX || target.y != oldY) pen.moved(target, oldX, oldY);
+                    if (target.x != oldX || target.y != oldY) {
+                        if (pen.moved(target, oldX, oldY)) redrawRequested = true;
+                    }
+                    if (opcode.equals("pen_clear") || opcode.equals("pen_stamp")
+                        || opcode.equals("pen_stampSprite") || opcode.equals("pen_penDown")) {
+                        // 对齐 Gandi scratch3_pen：清空、图章、落笔以及落笔时移动会 requestRedraw。
+                        redrawRequested = true;
+                    }
                     if (context.yielded()) {
-                        thread.wait = context.waitSeconds();
+                        scheduleWait(thread, context.waitSeconds());
                         return true;
                     }
                     return false;
                 }
             }
         }
-        if (target.x != oldX || target.y != oldY) pen.moved(target, oldX, oldY);
+        if (opcode.startsWith("motion_") && !target.isStage && target.visible) {
+            // Gandi RenderedTarget.setXY/setDirection 等在角色可见时 requestRedraw。
+            redrawRequested = true;
+        }
+        if (target.x != oldX || target.y != oldY) {
+            if (pen.moved(target, oldX, oldY)) redrawRequested = true;
+        }
         return false;
     }
 
@@ -537,6 +803,50 @@ public final class Vm {
         }
         thread.stack.push(frame);
         return recursive && !frame.warp;
+    }
+
+    private Sb3Project.Target stage() {
+        for (Sb3Project.Target target : project.targets) {
+            if (target.isStage) return target;
+        }
+        return null;
+    }
+
+    /** 对齐 Gandi scratch3_looks._setBackdrop：按编号/名称/关键字切换舞台背景并触发背景切换帽。 */
+    private void setBackdrop(Sb3Project.Target stage, Object requested) {
+        if (stage.costumes.isEmpty()) return;
+        String name = String.valueOf(requested);
+        int index = -1;
+        switch (name) {
+            case "next backdrop" -> index = stage.currentCostume + 1;
+            case "previous backdrop" -> index = stage.currentCostume - 1;
+            case "random backdrop" -> {
+                if (stage.costumes.size() > 1) {
+                    int exclude = Math.floorMod(stage.currentCostume, stage.costumes.size());
+                    int pick = random.nextInt(stage.costumes.size() - 1);
+                    index = pick >= exclude ? pick + 1 : pick;
+                }
+            }
+            default -> {
+                for (int i = 0; i < stage.costumes.size(); i++) {
+                    if (stage.costumes.get(i).name.equals(name)) {
+                        index = i;
+                        break;
+                    }
+                }
+                if (index < 0) {
+                    try {
+                        index = (int) Math.floor(Double.parseDouble(name.trim())) - 1;
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+        }
+        if (index < 0) return;
+        stage.currentCostume = Math.floorMod(index, stage.costumes.size());
+        if (!stage.costumes.isEmpty()) {
+            startHats("event_whenbackdropswitchesto", stage.costumes.get(stage.currentCostume).name);
+        }
     }
 
     private JsonValue mutationArray(JsonValue mutation, String name) {
@@ -624,6 +934,28 @@ public final class Vm {
             case "motion_xposition" -> thread.target.x;
             case "motion_yposition" -> thread.target.y;
             case "motion_direction" -> thread.target.direction;
+            case "sensing_timer" -> (currentMs - timerStartMs) / 1000.0;
+            case "looks_size" -> thread.target.size;
+            case "looks_visible" -> thread.target.visible;
+            case "looks_costumenumbername" -> {
+                String kind = field(block, "NUMBER_NAME", 0);
+                if ("name".equals(kind)) {
+                    yield thread.target.costumes.isEmpty() ? ""
+                        : thread.target.costumes.get(Math.floorMod(thread.target.currentCostume,
+                            thread.target.costumes.size())).name;
+                }
+                yield thread.target.currentCostume + 1;
+            }
+            case "looks_backdropnumbername" -> {
+                Sb3Project.Target stage = stage();
+                if (stage == null) yield "";
+                String kind = field(block, "NUMBER_NAME", 0);
+                if ("name".equals(kind)) {
+                    yield stage.costumes.isEmpty() ? ""
+                        : stage.costumes.get(Math.floorMod(stage.currentCostume, stage.costumes.size())).name;
+                }
+                yield stage.currentCostume + 1;
+            }
             case "operator_add" -> num(nested(thread, block, "NUM1", depth)) + num(nested(thread, block, "NUM2", depth));
             case "operator_subtract" -> num(nested(thread, block, "NUM1", depth)) - num(nested(thread, block, "NUM2", depth));
             case "operator_multiply" -> num(nested(thread, block, "NUM1", depth)) * num(nested(thread, block, "NUM2", depth));

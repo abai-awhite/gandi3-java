@@ -160,10 +160,14 @@ public final class PenExtension {
         return (height / 2.0 - stageY) * scaleY();
     }
 
-    public void moved(Sb3Project.Target target, float oldX, float oldY) {
-        if (oldX == target.x && oldY == target.y) return;
+    public boolean moved(Sb3Project.Target target, float oldX, float oldY) {
+        if (oldX == target.x && oldY == target.y) return false;
         State pen = states.get(target);
-        if (pen != null && pen.down) drawLine(pen, oldX, oldY, target.x, target.y);
+        if (pen != null && pen.down) {
+            drawLine(pen, oldX, oldY, target.x, target.y);
+            return true;
+        }
+        return false;
     }
 
     private State state(Sb3Project.Target target) {
