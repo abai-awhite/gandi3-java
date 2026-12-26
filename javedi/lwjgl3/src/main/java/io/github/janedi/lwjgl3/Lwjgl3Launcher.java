@@ -7,6 +7,7 @@ import com.badlogic.gdx.utils.GdxRuntimeException;
 import com.badlogic.gdx.utils.JsonWriter;
 import io.github.janedi.render.ScratchApplication;
 import io.github.janedi.render.StageRenderer;
+import io.github.janedi.runtime.ExtensionLoader;
 import io.github.janedi.runtime.Sb3Project;
 import io.github.janedi.runtime.Vm;
 import org.lwjgl.glfw.GLFW;
@@ -19,10 +20,10 @@ import java.nio.file.Path;
 public final class Lwjgl3Launcher {
     private static final String USAGE = """
         用法
-          java -jar javedi.jar [项目.sb3] [--frames N] [--screenshot 路径.png] [--state]
-          java -jar javedi.jar [项目.sb3] --headless --frames N [--state]
-          java -jar javedi.jar --pack 项目.sb3 输出.jar
-        省略项目路径时，使用 JAR 内嵌的 SB3 项目。
+          java -jar javedi.jar [项目.sb3] [--extensions 扩展目录] [--frames N] [--screenshot 路径.png] [--state]
+          java -jar javedi.jar [项目.sb3] [--extensions 扩展目录] --headless --frames N [--state]
+          java -jar javedi.jar --pack 项目.sb3 输出.jar [--extensions 扩展目录]
+        省略项目路径时，使用 JAR 内嵌的 SB3 项目。扩展目录中放置实现 BlockExtension 的扩展 JAR。
         """;
 
     public static void main(String[] args) {
@@ -41,21 +42,39 @@ public final class Lwjgl3Launcher {
             return;
         }
         if (args.length > 0 && "--pack".equals(args[0])) {
-            if (args.length != 3) throw new IllegalArgumentException("--pack 需要 SB3 输入路径和 JAR 输出路径");
+            if (args.length != 3 && args.length != 5) {
+                throw new IllegalArgumentException("--pack 需要 SB3 输入路径、JAR 输出路径和可选的 --extensions 扩展目录");
+            }
+            Path extensions = args.length == 5 ? parseExtensionsOption(args[3], args[4]) : null;
             Path output = Path.of(args[2]);
-            Sb3Packager.pack(Path.of(args[1]), output);
+            Sb3Packager.pack(Path.of(args[1]), output, extensions);
             System.out.println("已打包 " + output);
             return;
         }
 
         Options options = Options.parse(args);
+        if (!options.headless() && StartupHelper.startNewJvmIfRequired(args)) return;
         Sb3Project project = loadProject(options.project());
-        Vm vm = new Vm(project);
+        try (ExtensionLoader loader = new ExtensionLoader()) {
+            Vm vm = new Vm(project);
+            loader.loadClasspath(vm.extensions());
+            if (options.extensions() != null) loader.loadDirectory(options.extensions(), vm.extensions());
+            Thread thread = Thread.currentThread();
+            ClassLoader previous = thread.getContextClassLoader();
+            try {
+                thread.setContextClassLoader(loader.classLoader());
+                runProject(options, project, vm);
+            } finally {
+                thread.setContextClassLoader(previous);
+            }
+        }
+    }
+
+    private static void runProject(Options options, Sb3Project project, Vm vm) {
         if (options.headless()) {
             vm.greenFlag();
             for (int i = 0; i < options.frames(); i++) vm.step(ScratchApplication.FIXED_DELTA);
         } else {
-            if (StartupHelper.startNewJvmIfRequired(args)) return;
             if (UIUtils.isLinux) {
                 String wayland = System.getenv("WAYLAND_DISPLAY");
                 String display = System.getenv("DISPLAY");
@@ -74,7 +93,18 @@ public final class Lwjgl3Launcher {
             configuration.disableAudio(true);
             new Lwjgl3Application(new ScratchApplication(project, vm, options.frames(), options.screenshot()), configuration);
         }
-        if (options.state()) printState(project, vm);
+        if (options.state()) {
+            try {
+                printState(project, vm);
+            } catch (IOException exception) {
+                throw new GdxRuntimeException("无法输出 VM 状态", exception);
+            }
+        }
+    }
+
+    private static Path parseExtensionsOption(String option, String directory) {
+        if (!"--extensions".equals(option)) throw new IllegalArgumentException("预期选项 --extensions");
+        return Path.of(directory);
     }
 
     private static Sb3Project loadProject(Path path) throws IOException {
@@ -121,15 +151,22 @@ public final class Lwjgl3Launcher {
         return value instanceof Number number && !Double.isFinite(number.doubleValue()) ? number.toString() : value;
     }
 
-    private record Options(Path project, int frames, Path screenshot, boolean state, boolean headless) {
+    private record Options(Path project, Path extensions, int frames, Path screenshot, boolean state, boolean headless) {
         static Options parse(String[] args) {
             Path project = null;
+            Path extensions = null;
             int frames = 0;
             Path screenshot = null;
             boolean state = false;
             boolean headless = false;
             for (int i = 0; i < args.length; i++) {
                 switch (args[i]) {
+                    case "--extensions" -> {
+                        if (extensions != null || ++i == args.length || args[i].startsWith("--")) {
+                            throw new IllegalArgumentException("--extensions 需要一个扩展目录");
+                        }
+                        extensions = Path.of(args[i]);
+                    }
                     case "--frames" -> {
                         if (frames != 0 || ++i == args.length) throw new IllegalArgumentException("--frames 需要一个正整数");
                         frames = Integer.parseInt(args[i]);
@@ -152,7 +189,7 @@ public final class Lwjgl3Launcher {
             }
             if (headless && frames == 0) throw new IllegalArgumentException("--headless 需要 --frames N");
             if (headless && screenshot != null) throw new IllegalArgumentException("--screenshot 需要桌面窗口");
-            return new Options(project, frames, screenshot, state, headless);
+            return new Options(project, extensions, frames, screenshot, state, headless);
         }
     }
 }
