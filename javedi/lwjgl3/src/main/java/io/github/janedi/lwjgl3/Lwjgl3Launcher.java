@@ -2,11 +2,13 @@ package io.github.janedi.lwjgl3;
 
 import com.badlogic.gdx.backends.lwjgl3.Lwjgl3Application;
 import com.badlogic.gdx.backends.lwjgl3.Lwjgl3ApplicationConfiguration;
+import com.badlogic.gdx.backends.lwjgl3.Lwjgl3Window;
+import com.badlogic.gdx.backends.lwjgl3.Lwjgl3WindowListener;
 import com.badlogic.gdx.scenes.scene2d.utils.UIUtils;
 import com.badlogic.gdx.utils.GdxRuntimeException;
 import com.badlogic.gdx.utils.JsonWriter;
 import io.github.janedi.render.ScratchApplication;
-import io.github.janedi.render.StageRenderer;
+import io.github.janedi.render.TickClock;
 import io.github.janedi.runtime.ExtensionLoader;
 import io.github.janedi.runtime.Sb3Project;
 import io.github.janedi.runtime.Vm;
@@ -21,9 +23,10 @@ public final class Lwjgl3Launcher {
     private static final String USAGE = """
         用法
           java -jar javedi.jar [项目.sb3] [--extensions 扩展目录] [--frames N] [--screenshot 路径.png] [--state]
-          java -jar javedi.jar [项目.sb3] [--extensions 扩展目录] --headless --frames N [--state]
+          java -jar javedi.jar [项目.sb3] [--extensions 扩展目录] --headless (--frames N | --ticks N) [--state]
           java -jar javedi.jar --pack 项目.sb3 输出.jar [--extensions 扩展目录]
         省略项目路径时，使用 JAR 内嵌的 SB3 项目。扩展目录中放置实现 BlockExtension 的扩展 JAR。
+        --frames 为 60fps 渲染帧数，--ticks 为 32Hz 逻辑 tick 数。
         """;
 
     public static void main(String[] args) {
@@ -62,18 +65,25 @@ public final class Lwjgl3Launcher {
             ClassLoader previous = thread.getContextClassLoader();
             try {
                 thread.setContextClassLoader(loader.classLoader());
-                runProject(options, project, vm);
+                runProject(options, project, vm, args);
             } finally {
                 thread.setContextClassLoader(previous);
             }
         }
     }
 
-    private static void runProject(Options options, Sb3Project project, Vm vm) {
+    private static void runProject(Options options, Sb3Project project, Vm vm, String[] rawArgs) {
         if (options.headless()) {
             vm.greenFlag();
-            for (int i = 0; i < options.frames(); i++) vm.step(ScratchApplication.FIXED_DELTA);
+            Runnable tick = () -> vm.step(TickClock.TICK_SECONDS);
+            if (options.ticks() > 0) {
+                for (int i = 0; i < options.ticks(); i++) tick.run();
+            } else {
+                TickClock clock = new TickClock();
+                for (int i = 0; i < options.frames(); i++) clock.advance(TickClock.FRAME_SECONDS, tick);
+            }
         } else {
+            if (StartupHelper.startNewJvmIfRequired(rawArgs)) return;
             if (UIUtils.isLinux) {
                 String wayland = System.getenv("WAYLAND_DISPLAY");
                 String display = System.getenv("DISPLAY");
@@ -85,12 +95,61 @@ public final class Lwjgl3Launcher {
             }
             Lwjgl3ApplicationConfiguration configuration = new Lwjgl3ApplicationConfiguration();
             configuration.setTitle("javedi");
-            configuration.setWindowedMode(StageRenderer.WIDTH, StageRenderer.HEIGHT);
+            configuration.setWindowedMode(project.stageWidth, project.stageHeight);
             configuration.setWindowIcon("libgdx128.png", "libgdx64.png", "libgdx32.png", "libgdx16.png");
             configuration.useVsync(options.frames() == 0);
             configuration.setForegroundFPS(options.frames() == 0 ? 60 : 0);
             configuration.disableAudio(true);
-            new Lwjgl3Application(new ScratchApplication(project, vm, options.frames(), options.screenshot()), configuration);
+            ScratchApplication application = new ScratchApplication(project, vm, options.frames(), options.screenshot());
+            boolean debugInput = Boolean.getBoolean("javedi.debug.input");
+            configuration.setWindowListener(new Lwjgl3WindowListener() {
+                @Override
+                public void created(Lwjgl3Window window) {
+                    window.postRunnable(() -> {
+                        window.focusWindow();
+                        if (debugInput) {
+                            System.err.println("input: focus requested, focused=" + window.isFocused());
+                        }
+                    });
+                }
+
+                @Override
+                public boolean closeRequested() {
+                    return true;
+                }
+
+                @Override
+                public void iconified(boolean isIconified) {
+                    if (isIconified) {
+                        if (debugInput) System.err.println("input: window iconified");
+                        application.focusLost();
+                    }
+                }
+
+                @Override
+                public void maximized(boolean isMaximized) {
+                }
+
+                @Override
+                public void focusLost() {
+                    if (debugInput) System.err.println("input: window focus lost");
+                    application.focusLost();
+                }
+
+                @Override
+                public void focusGained() {
+                    if (debugInput) System.err.println("input: window focus gained");
+                }
+
+                @Override
+                public void filesDropped(String[] files) {
+                }
+
+                @Override
+                public void refreshRequested() {
+                }
+            });
+            new Lwjgl3Application(application, configuration);
         }
         if (options.state()) {
             try {
@@ -150,11 +209,12 @@ public final class Lwjgl3Launcher {
         return value instanceof Number number && !Double.isFinite(number.doubleValue()) ? number.toString() : value;
     }
 
-    private record Options(Path project, Path extensions, int frames, Path screenshot, boolean state, boolean headless) {
+    private record Options(Path project, Path extensions, int frames, int ticks, Path screenshot, boolean state, boolean headless) {
         static Options parse(String[] args) {
             Path project = null;
             Path extensions = null;
             int frames = 0;
+            int ticks = 0;
             Path screenshot = null;
             boolean state = false;
             boolean headless = false;
@@ -171,6 +231,11 @@ public final class Lwjgl3Launcher {
                         frames = Integer.parseInt(args[i]);
                         if (frames <= 0) throw new IllegalArgumentException("--frames 需要一个正整数");
                     }
+                    case "--ticks" -> {
+                        if (ticks != 0 || ++i == args.length) throw new IllegalArgumentException("--ticks 需要一个正整数");
+                        ticks = Integer.parseInt(args[i]);
+                        if (ticks <= 0) throw new IllegalArgumentException("--ticks 需要一个正整数");
+                    }
                     case "--screenshot" -> {
                         if (screenshot != null || ++i == args.length || args[i].startsWith("--")) {
                             throw new IllegalArgumentException("--screenshot 需要一个 PNG 输出路径");
@@ -186,9 +251,17 @@ public final class Lwjgl3Launcher {
                     }
                 }
             }
-            if (headless && frames == 0) throw new IllegalArgumentException("--headless 需要 --frames N");
+            if (headless && frames == 0 && ticks == 0) {
+                throw new IllegalArgumentException("--headless 需要 --ticks N 或 --frames N");
+            }
+            if (headless && frames > 0 && ticks > 0) {
+                throw new IllegalArgumentException("--ticks 与 --frames 只能指定一个");
+            }
+            if (!headless && ticks > 0) {
+                throw new IllegalArgumentException("--ticks 仅用于 --headless");
+            }
             if (headless && screenshot != null) throw new IllegalArgumentException("--screenshot 需要桌面窗口");
-            return new Options(project, extensions, frames, screenshot, state, headless);
+            return new Options(project, extensions, frames, ticks, screenshot, state, headless);
         }
     }
 }

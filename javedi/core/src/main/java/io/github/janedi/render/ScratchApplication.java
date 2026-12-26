@@ -16,14 +16,19 @@ import java.util.HashMap;
 import java.util.Map;
 
 public final class ScratchApplication extends ApplicationAdapter {
-    public static final float FIXED_DELTA = 1f / 60f;
+    /** 逻辑 tick：每秒 32 次 VM 步进；渲染帧率独立为 60fps。 */
+    public static final int TICKS_PER_SECOND = TickClock.TICKS_PER_SECOND;
+    public static final int RENDER_FRAMES_PER_SECOND = TickClock.RENDER_FRAMES_PER_SECOND;
+    public static final float FIXED_DELTA = TickClock.TICK_SECONDS;
 
     private final Sb3Project project;
     private final Vm vm;
     private final int frameLimit;
     private final Path screenshot;
     private final Map<Integer, String> pressedKeys = new HashMap<>();
+    private final TickClock clock = new TickClock();
     private StageRenderer renderer;
+    private boolean draggingSlider;
     private int frames;
 
     /** frameLimit 为 0 时持续运行。 */
@@ -56,6 +61,45 @@ public final class ScratchApplication extends ApplicationAdapter {
                 if (!pressedKeys.containsValue(key)) vm.keyUp(key);
                 return true;
             }
+
+            @Override
+            public boolean mouseMoved(int screenX, int screenY) {
+                updateMouse(screenX, screenY);
+                return true;
+            }
+
+            @Override
+            public boolean touchDown(int screenX, int screenY, int pointer, int button) {
+                updateMouse(screenX, screenY);
+                if (button == Input.Buttons.LEFT
+                    && renderer.pointerDown(renderer.stageX(screenX, screenY), renderer.stageY(screenX, screenY))) {
+                    draggingSlider = true;
+                    return true;
+                }
+                if (button == Input.Buttons.LEFT) vm.mouseButton(true);
+                return true;
+            }
+
+            @Override
+            public boolean touchDragged(int screenX, int screenY, int pointer) {
+                updateMouse(screenX, screenY);
+                if (draggingSlider) {
+                    renderer.pointerMove(renderer.stageX(screenX, screenY), renderer.stageY(screenX, screenY));
+                }
+                return true;
+            }
+
+            @Override
+            public boolean touchUp(int screenX, int screenY, int pointer, int button) {
+                updateMouse(screenX, screenY);
+                if (draggingSlider) {
+                    renderer.pointerUp(renderer.stageX(screenX, screenY), renderer.stageY(screenX, screenY));
+                    draggingSlider = false;
+                    return true;
+                }
+                if (button == Input.Buttons.LEFT) vm.mouseButton(false);
+                return true;
+            }
         });
         vm.greenFlag();
     }
@@ -67,7 +111,11 @@ public final class ScratchApplication extends ApplicationAdapter {
 
     @Override
     public void render() {
-        vm.step(frameLimit > 0 ? FIXED_DELTA : Gdx.graphics.getDeltaTime());
+        // 渲染帧恒为 60fps；限帧模式用固定 1/60 秒时间步保证可复现。
+        double elapsed = frameLimit > 0
+            ? TickClock.FRAME_SECONDS
+            : Math.min(Gdx.graphics.getDeltaTime(), 0.25);
+        clock.advance(elapsed, () -> vm.step(TickClock.TICK_SECONDS));
         renderer.render();
         frames++;
         if (screenshot != null && frames == (frameLimit > 0 ? frameLimit : 1)) {
@@ -83,8 +131,24 @@ public final class ScratchApplication extends ApplicationAdapter {
 
     @Override
     public void pause() {
+        releaseInput();
+    }
+
+    /** 窗口失焦或最小化时调用：松开所有按键/鼠标，避免切回窗口后状态卡住。 */
+    public void focusLost() {
+        releaseInput();
+    }
+
+    private void releaseInput() {
         pressedKeys.values().forEach(vm::keyUp);
         pressedKeys.clear();
+        draggingSlider = false;
+        if (renderer != null) renderer.cancelPointer();
+        vm.clearInput();
+    }
+
+    private void updateMouse(int screenX, int screenY) {
+        if (renderer != null) vm.mousePosition(renderer.stageX(screenX, screenY), renderer.stageY(screenX, screenY));
     }
 
     @Override
@@ -95,7 +159,7 @@ public final class ScratchApplication extends ApplicationAdapter {
         }
     }
 
-    private static String scratchKey(int keycode) {
+    static String scratchKey(int keycode) {
         if (keycode >= Input.Keys.A && keycode <= Input.Keys.Z) {
             return String.valueOf((char) ('a' + keycode - Input.Keys.A));
         }
@@ -112,6 +176,17 @@ public final class ScratchApplication extends ApplicationAdapter {
             case Input.Keys.LEFT -> "left arrow";
             case Input.Keys.RIGHT -> "right arrow";
             case Input.Keys.ENTER, Input.Keys.NUMPAD_ENTER -> "enter";
+            case Input.Keys.MINUS -> "-";
+            case Input.Keys.EQUALS -> "=";
+            case Input.Keys.LEFT_BRACKET -> "[";
+            case Input.Keys.RIGHT_BRACKET -> "]";
+            case Input.Keys.BACKSLASH -> "\\";
+            case Input.Keys.SEMICOLON -> ";";
+            case Input.Keys.APOSTROPHE -> "'";
+            case Input.Keys.GRAVE -> "`";
+            case Input.Keys.COMMA -> ",";
+            case Input.Keys.PERIOD -> ".";
+            case Input.Keys.SLASH -> "/";
             default -> null;
         };
     }

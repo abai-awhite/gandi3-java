@@ -16,13 +16,23 @@ import java.util.List;
 import java.util.Map;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public final class Sb3Project {
     private static final int MAX_ENTRY = 32 * 1024 * 1024;
     private static final int MAX_TOTAL = 128 * 1024 * 1024;
     private static final int MAX_ENTRIES = 10000;
+    private static final String CONFIG_MAGIC = " // _twconfig_";
+    private static final Pattern SVG_TAG = Pattern.compile("<svg\\b([^>]*)>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern VIEW_BOX = Pattern.compile("\\bviewBox\\s*=\\s*[\"']([^\"']*)[\"']", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SVG_WIDTH = Pattern.compile("\\bwidth\\s*=\\s*[\"']([^\"']*)[\"']", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SVG_HEIGHT = Pattern.compile("\\bheight\\s*=\\s*[\"']([^\"']*)[\"']", Pattern.CASE_INSENSITIVE);
 
     public final List<Target> targets = new ArrayList<>();
+    public final List<Monitor> monitors = new ArrayList<>();
+    public int stageWidth = 480;
+    public int stageHeight = 360;
     private final Map<String, byte[]> assets = new LinkedHashMap<>();
 
     public static Sb3Project load(Path path) throws IOException {
@@ -73,34 +83,314 @@ public final class Sb3Project {
             if (targets == null || !targets.isArray()) {
                 throw new IOException("Missing targets array");
             }
+            int[] dimensions = stageSize(root);
+            project.stageWidth = dimensions[0];
+            project.stageHeight = dimensions[1];
             for (JsonValue target : targets) {
                 project.targets.add(new Target(target));
             }
+            project.resolveCostumes();
+            JsonValue monitorValues = root.get("monitors");
+            if (monitorValues != null && monitorValues.isArray()) {
+                for (JsonValue monitor : monitorValues) {
+                    if (monitor.isObject()) {
+                        project.monitors.add(new Monitor(monitor, project.stageWidth, project.stageHeight));
+                    }
+                }
+            }
+            project.resolveMonitors();
         } catch (RuntimeException exception) {
             throw new IOException("Invalid project.json", exception);
         }
         return project;
     }
 
+    private static int[] stageSize(JsonValue root) {
+        int width = dimension(root.get("width"), 480);
+        int height = dimension(root.get("height"), 360);
+        JsonValue options = projectOptions(root);
+        if (options != null) {
+            width = dimension(options.get("width"), width);
+            height = dimension(options.get("height"), height);
+        }
+        return new int[]{width, height};
+    }
+
+    private static JsonValue projectOptions(JsonValue root) {
+        JsonValue targets = root.get("targets");
+        if (targets != null) {
+            for (JsonValue target : targets) {
+                if (target.isObject() && target.getBoolean("isStage", false)) {
+                    JsonValue options = configFromComments(target.get("comments"));
+                    if (options != null) return options;
+                }
+            }
+        }
+        return configFromComments(root.get("comments"));
+    }
+
+    private static JsonValue configFromComments(JsonValue comments) {
+        if (comments == null) return null;
+        for (JsonValue comment : comments) {
+            if (comment == null || !comment.isObject()) continue;
+            String text = comment.getString("text", "");
+            if (!text.contains(CONFIG_MAGIC)) continue;
+            for (String rawLine : text.split("\n")) {
+                String line = rawLine.endsWith("\r") ? rawLine.substring(0, rawLine.length() - 1) : rawLine;
+                if (!line.endsWith(CONFIG_MAGIC)) continue;
+                String json = line.substring(0, line.length() - CONFIG_MAGIC.length());
+                try {
+                    JsonValue parsed = new JsonReader().parse(json);
+                    if (parsed != null && parsed.isObject()) return parsed;
+                } catch (RuntimeException ignored) {
+                    // 无效配置注释按不存在处理。
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int dimension(JsonValue value, int fallback) {
+        if (value == null || value.isNull()) return fallback;
+        try {
+            double number = value.isNumber() ? value.asDouble() : Double.parseDouble(value.asString().trim());
+            if (!Double.isFinite(number) || number <= 0) return fallback;
+            return (int) Math.max(1, Math.min(16384, Math.round(number)));
+        } catch (RuntimeException invalid) {
+            return fallback;
+        }
+    }
+
+    private void resolveCostumes() {
+        for (Target target : targets) {
+            for (Costume costume : target.costumes) {
+                if ("svg".equalsIgnoreCase(costume.dataFormat)) {
+                    costume.resolveSvg(assets.get(costume.md5ext));
+                }
+            }
+        }
+    }
+
+    private void resolveMonitors() {
+        for (Monitor monitor : monitors) {
+            if (monitor.variableName.isEmpty()) continue;
+            Target preferred = null;
+            if (monitor.spriteName != null) {
+                for (Target target : targets) {
+                    if (!target.isStage && target.name.equals(monitor.spriteName)) {
+                        preferred = target;
+                        break;
+                    }
+                }
+            } else {
+                for (Target target : targets) {
+                    if (target.isStage) {
+                        preferred = target;
+                        break;
+                    }
+                }
+            }
+            monitor.variable = findVariable(preferred, monitor.variableName);
+            if (monitor.variable == null) {
+                for (Target target : targets) {
+                    monitor.variable = findVariable(target, monitor.variableName);
+                    if (monitor.variable != null) break;
+                }
+            }
+        }
+    }
+
+    private static Variable findVariable(Target target, String key) {
+        if (target == null) return null;
+        Variable byId = target.variables.get(key);
+        if (byId != null) return byId;
+        for (Variable variable : target.variables.values()) {
+            if (variable.name.equals(key)) return variable;
+        }
+        return null;
+    }
+
     public byte[] asset(String name) {
         return assets.get(name);
     }
 
+    public static final class Monitor {
+        public final String id;
+        public final String mode;
+        public final String opcode;
+        public final String variableName;
+        public final String spriteName;
+        public final boolean visible;
+        public final double x;
+        public final double y;
+        public final double sliderMin;
+        public final double sliderMax;
+        public final boolean isDiscrete;
+        public Variable variable;
+
+        Monitor(JsonValue monitor, int stageWidth, int stageHeight) {
+            id = monitor.getString("id", "");
+            mode = monitor.getString("mode", "default");
+            opcode = monitor.getString("opcode", "data_variable");
+            JsonValue params = monitor.get("params");
+            variableName = params == null ? ""
+                : params.getString("VARIABLE", params.getString("LIST", ""));
+            JsonValue sprite = monitor.get("spriteName");
+            spriteName = sprite == null || sprite.isNull() ? null : sprite.asString();
+            visible = monitor.getBoolean("visible", false);
+            double storedX = monitor.getDouble("x", 0) + (stageWidth - 480) / 2.0;
+            double storedY = monitor.getDouble("y", 0) + (stageHeight - 360) / 2.0;
+            x = Math.max(0, Math.min(stageWidth, storedX));
+            y = Math.max(0, Math.min(stageHeight, storedY));
+            double min = monitor.getDouble("sliderMin", 0);
+            double max = monitor.getDouble("sliderMax", 100);
+            sliderMin = Double.isFinite(min) ? min : 0;
+            sliderMax = Double.isFinite(max) ? max : 100;
+            isDiscrete = monitor.getBoolean("isDiscrete", true);
+        }
+    }
+
     public static final class Costume {
+        public final String id;
         public final String name;
+        public final String folder;
         public final String md5ext;
         public final String dataFormat;
         public final float rotationCenterX;
         public final float rotationCenterY;
         public final float bitmapResolution;
+        private boolean hasViewBox;
+        private float viewBoxX;
+        private float viewBoxY;
+        private float viewBoxWidth;
+        private float viewBoxHeight;
 
         Costume(JsonValue costume) {
+            id = costume.getString("id", "");
             name = costume.getString("name", "");
+            folder = normalizeFolder(costume.getString("folder", ""));
             dataFormat = costume.getString("dataFormat", "");
             md5ext = costume.getString("md5ext", costume.getString("assetId", "") + "." + dataFormat);
             rotationCenterX = costume.getFloat("rotationCenterX", 0);
             rotationCenterY = costume.getFloat("rotationCenterY", 0);
             bitmapResolution = costume.getFloat("bitmapResolution", 1);
+        }
+
+        /**
+         * Scratch/Gandi 的 SVG 旋转中心使用 SVG 用户坐标（viewBox 坐标系），
+         * 而纹理、碰撞和画笔都按栅格图像素坐标工作；这里把中心换算到实际栅格尺寸。
+         */
+        void resolveSvg(byte[] asset) {
+            if (asset == null || asset.length == 0) return;
+            String text = new String(asset, StandardCharsets.UTF_8);
+            Matcher tag = SVG_TAG.matcher(text);
+            if (!tag.find()) return;
+            String attributes = tag.group(1);
+            float[] box = numbers(attribute(VIEW_BOX, attributes));
+            if (box != null && box.length == 4 && box[2] > 0 && box[3] > 0) {
+                viewBoxX = box[0];
+                viewBoxY = box[1];
+                viewBoxWidth = box[2];
+                viewBoxHeight = box[3];
+                hasViewBox = true;
+            } else {
+                float[] width = numbers(attribute(SVG_WIDTH, attributes));
+                float[] height = numbers(attribute(SVG_HEIGHT, attributes));
+                if (width != null && width.length > 0 && height != null && height.length > 0
+                    && width[0] > 0 && height[0] > 0) {
+                    viewBoxX = 0;
+                    viewBoxY = 0;
+                    viewBoxWidth = width[0];
+                    viewBoxHeight = height[0];
+                    hasViewBox = true;
+                }
+            }
+        }
+
+        /** 是否解析到了可用的 SVG viewBox / 内禀尺寸。 */
+        public boolean hasViewBox() {
+            return hasViewBox && viewBoxWidth > 0 && viewBoxHeight > 0;
+        }
+
+        /** SVG 逻辑宽度（viewBox 单位）；位图或缺失时返回 0。 */
+        public float viewBoxWidth() {
+            return hasViewBox() ? viewBoxWidth : 0f;
+        }
+
+        /** SVG 逻辑高度（viewBox 单位）；位图或缺失时返回 0。 */
+        public float viewBoxHeight() {
+            return hasViewBox() ? viewBoxHeight : 0f;
+        }
+
+        /** 旋转中心在 SVG viewBox 坐标系中的 x 值。 */
+        public float logicalCenterX() {
+            return hasViewBox() ? rotationCenterX - viewBoxX : rotationCenterX;
+        }
+
+        /** 旋转中心在 SVG viewBox 坐标系中的 y 值。 */
+        public float logicalCenterY() {
+            return hasViewBox() ? rotationCenterY - viewBoxY : rotationCenterY;
+        }
+
+        /** 旋转中心在栅格图像（宽 rasterWidth 像素）中的像素 x 坐标。 */
+        public float pixelCenterX(float rasterWidth) {
+            if (hasViewBox && viewBoxWidth > 0 && Float.isFinite(rasterWidth) && rasterWidth > 0) {
+                return (rotationCenterX - viewBoxX) * (rasterWidth / viewBoxWidth);
+            }
+            return rotationCenterX;
+        }
+
+        /** 旋转中心在栅格图像（高 rasterHeight 像素）中的像素 y 坐标。 */
+        public float pixelCenterY(float rasterHeight) {
+            if (hasViewBox && viewBoxHeight > 0 && Float.isFinite(rasterHeight) && rasterHeight > 0) {
+                return (rotationCenterY - viewBoxY) * (rasterHeight / viewBoxHeight);
+            }
+            return rotationCenterY;
+        }
+
+        private static String attribute(Pattern pattern, String attributes) {
+            Matcher matcher = pattern.matcher(attributes);
+            return matcher.find() ? matcher.group(1) : null;
+        }
+
+        private static float[] numbers(String value) {
+            if (value == null) return null;
+            String[] parts = value.trim().split("[\\s,]+");
+            float[] result = new float[parts.length];
+            int count = 0;
+            for (String part : parts) {
+                String cleaned = part.trim().replace("px", "").trim();
+                if (cleaned.isEmpty()) continue;
+                try {
+                    float number = Float.parseFloat(cleaned);
+                    if (!Float.isFinite(number)) return null;
+                    result[count++] = number;
+                } catch (NumberFormatException ignored) {
+                    return null;
+                }
+            }
+            if (count == 0) return null;
+            return java.util.Arrays.copyOf(result, count);
+        }
+
+        /** Gandi 引擎存档里按造型全名索引，文件夹各层用 // 连接（例如 造型//立体）。 */
+        public String pathName() {
+            if (folder.isEmpty()) return name;
+            int legacy = name.lastIndexOf("//");
+            String display = legacy >= 0 ? name.substring(legacy + 2) : name;
+            return folder.replace("/", "//") + "//" + display;
+        }
+
+        private static String normalizeFolder(String folder) {
+            if (folder == null || folder.isEmpty()) return "";
+            StringBuilder out = new StringBuilder();
+            for (String part : folder.split("/")) {
+                String trimmed = part.trim();
+                if (trimmed.isEmpty()) continue;
+                if (out.length() > 0) out.append('/');
+                out.append(trimmed);
+            }
+            return out.toString();
         }
     }
 
@@ -125,8 +415,21 @@ public final class Sb3Project {
         public float size;
         public boolean visible;
         public String rotationStyle;
+        public boolean draggable;
+        public double volume;
+        public double color;
+        public double fisheye;
+        public double whirl;
+        public double pixelate;
+        public double mosaic;
+        public double brightness;
+        public double ghost;
         public int currentCostume;
-        public final int layerOrder;
+        public int layerOrder;
+        /** Gandi 引擎存档（extensionStorage['gandi3.engine']），碰撞体等数据；没有则为 null。 */
+        public final JsonValue engineStore;
+        /** Gandi 瓦片地图（gandi.tilemap）；不是地图角色则为 null。 */
+        public final Tilemap tilemap;
         public final List<Costume> costumes = new ArrayList<>();
         public final Map<String, Variable> variables = new LinkedHashMap<>();
         public final Map<String, JsonValue> blocks = new LinkedHashMap<>();
@@ -136,18 +439,30 @@ public final class Sb3Project {
         private final float initialSize;
         private final boolean initialVisible;
         private final String initialRotationStyle;
+        private final boolean initialDraggable;
+        private final double initialVolume;
         private final int initialCostume;
+        private final int initialLayerOrder;
 
         Target(JsonValue target) {
             name = target.getString("name", "");
             isStage = target.getBoolean("isStage", false);
             layerOrder = target.getInt("layerOrder", 0);
+            initialLayerOrder = layerOrder;
+            JsonValue storage = target.get("extensionStorage");
+            JsonValue engine = storage != null && storage.isObject() ? storage.get("gandi3.engine") : null;
+            engineStore = engine != null && engine.isObject() ? engine : null;
+            JsonValue gandi = target.get("gandi");
+            JsonValue tilemapValues = gandi != null && gandi.isObject() ? gandi.get("tilemap") : null;
+            tilemap = tilemapValues != null && tilemapValues.isObject() ? Tilemap.parse(tilemapValues) : null;
             initialX = target.getFloat("x", 0);
             initialY = target.getFloat("y", 0);
             initialDirection = target.getFloat("direction", 90);
             initialSize = target.getFloat("size", 100);
             initialVisible = target.getBoolean("visible", true);
             initialRotationStyle = target.getString("rotationStyle", "all around");
+            initialDraggable = target.getBoolean("draggable", false);
+            initialVolume = target.getDouble("volume", 100);
             initialCostume = target.getInt("currentCostume", 0);
             JsonValue costumeValues = target.get("costumes");
             if (costumeValues != null) {
@@ -181,10 +496,159 @@ public final class Sb3Project {
             size = initialSize;
             visible = initialVisible;
             rotationStyle = initialRotationStyle;
+            draggable = initialDraggable;
+            volume = initialVolume;
+            this.color = 0;
+            this.fisheye = 0;
+            this.whirl = 0;
+            this.pixelate = 0;
+            this.mosaic = 0;
+            this.brightness = 0;
+            this.ghost = 0;
             currentCostume = initialCostume;
+            layerOrder = initialLayerOrder;
             for (Variable variable : variables.values()) {
                 variable.value = variable.initial;
             }
+        }
+    }
+
+    /** Gandi 瓦片地图模型：只保留运行与渲染需要的当前地图、图块集槽和瓦片层。 */
+    public static final class Tilemap {
+        public final int cols;
+        public final int rows;
+        public final int tileWidth;
+        public final int tileHeight;
+        public final String orientation;
+        public final double rowPitch;
+        public final double[] origin;
+        public final Tileset[] slots;
+        public final List<TileLayer> layers;
+
+        static Tilemap parse(JsonValue root) {
+            JsonValue map = currentMap(root);
+            if (map == null) return null;
+            int cols = map.getInt("cols", 0);
+            int rows = map.getInt("rows", 0);
+            int tileWidth = map.getInt("tileWidth", 0);
+            int tileHeight = map.getInt("tileHeight", 0);
+            if (cols <= 0 || rows <= 0 || tileWidth <= 0 || tileHeight <= 0) return null;
+            if ((long) cols * rows > 4_000_000L) return null;
+
+            Map<String, Tileset> byId = new LinkedHashMap<>();
+            JsonValue tilesetValues = root.get("tilesets");
+            if (tilesetValues != null && tilesetValues.isArray()) {
+                for (JsonValue value : tilesetValues) {
+                    if (!value.isObject()) continue;
+                    Tileset tileset = new Tileset(value);
+                    if (!tileset.id.isEmpty()) byId.put(tileset.id, tileset);
+                }
+            }
+            JsonValue slotValues = map.get("tilesets");
+            if (slotValues != null && slotValues.isArray()) {
+                Tileset[] slots = new Tileset[Math.min(64, slotValues.size)];
+                for (int i = 0; i < slots.length; i++) {
+                    JsonValue id = slotValues.get(i);
+                    if (id != null && !id.isNull()) slots[i] = byId.get(id.asString());
+                }
+                List<TileLayer> layers = new ArrayList<>();
+                JsonValue layerValues = map.get("layers");
+                if (layerValues != null && layerValues.isArray()) {
+                    for (JsonValue value : layerValues) {
+                        if (!value.isObject()) continue;
+                        String kind = value.getString("kind", "tiles");
+                        if (!"tiles".equals(kind)) continue;
+                        layers.add(new TileLayer(value));
+                    }
+                }
+                String orientation = map.getString("orientation", "ortho");
+                double pitch = switch (orientation) {
+                    case "stagger" -> tileHeight / 2.0;
+                    case "hex" -> tileHeight * 0.75;
+                    default -> tileHeight;
+                };
+                double[] origin = null;
+                JsonValue originValue = map.get("origin");
+                if (originValue != null && originValue.isArray() && originValue.size >= 2) {
+                    double x = originValue.getDouble(0);
+                    double y = originValue.getDouble(1);
+                    if (Double.isFinite(x) && Double.isFinite(y)) origin = new double[]{x, y};
+                }
+                return new Tilemap(cols, rows, tileWidth, tileHeight, orientation, pitch, origin, slots, layers);
+            }
+            return null;
+        }
+
+        private Tilemap(int cols, int rows, int tileWidth, int tileHeight, String orientation,
+                        double rowPitch, double[] origin, Tileset[] slots, List<TileLayer> layers) {
+            this.cols = cols;
+            this.rows = rows;
+            this.tileWidth = tileWidth;
+            this.tileHeight = tileHeight;
+            this.orientation = orientation;
+            this.rowPitch = rowPitch;
+            this.origin = origin;
+            this.slots = slots;
+            this.layers = layers;
+        }
+
+        private static JsonValue currentMap(JsonValue root) {
+            JsonValue maps = root.get("maps");
+            if (maps == null || !maps.isArray() || maps.size == 0) return null;
+            int current = root.getInt("current", 0);
+            if (current < 0 || current >= maps.size) current = 0;
+            JsonValue map = maps.get(current);
+            return map != null && map.isObject() ? map : null;
+        }
+
+        /** 地图局部左上角为原点的默认原点：地图正中。 */
+        public double originX() {
+            return origin != null ? origin[0] : cols * tileWidth / 2.0;
+        }
+
+        public double originY() {
+            return origin != null ? origin[1] : rows * tileHeight / 2.0;
+        }
+    }
+
+    public static final class Tileset {
+        public final String id;
+        public final String costumeId;
+        public final String costumeName;
+        public final int tileWidth;
+        public final int tileHeight;
+        public final float margin;
+        public final float spacing;
+
+        Tileset(JsonValue value) {
+            id = value.getString("id", "");
+            costumeId = value.getString("costumeId", "");
+            costumeName = value.getString("costumeName", "");
+            tileWidth = Math.max(1, value.getInt("tileWidth", 16));
+            tileHeight = Math.max(1, value.getInt("tileHeight", 16));
+            margin = finiteNonNegative(value.getFloat("margin", 0));
+            spacing = finiteNonNegative(value.getFloat("spacing", 0));
+        }
+
+        private static float finiteNonNegative(float value) {
+            return Float.isFinite(value) && value > 0 ? value : 0;
+        }
+    }
+
+    public static final class TileLayer {
+        public final String id;
+        public final String name;
+        public final boolean visible;
+        public final double opacity;
+        public final String data;
+
+        TileLayer(JsonValue value) {
+            id = value.getString("id", "");
+            name = value.getString("name", "");
+            visible = value.getBoolean("visible", true);
+            double alpha = value.getDouble("opacity", 1);
+            opacity = Double.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
+            data = value.getString("data", "");
         }
     }
 

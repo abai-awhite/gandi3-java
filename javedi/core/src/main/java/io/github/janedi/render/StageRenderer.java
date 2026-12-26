@@ -13,25 +13,40 @@ import io.github.janedi.runtime.Sb3Project;
 import io.github.janedi.runtime.PenExtension;
 import io.github.janedi.runtime.Sb3Project.Target;
 
+import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public final class StageRenderer implements Disposable {
+    /** 默认舞台逻辑尺寸；实际尺寸取自工程配置。 */
     public static final int WIDTH = 480;
     public static final int HEIGHT = 360;
     private final Sb3Project project;
-    private final List<Target> drawOrder;
-    private final FitViewport viewport = new FitViewport(WIDTH, HEIGHT);
-    private final Map<String, Texture> textures = new HashMap<>();
+    private List<Target> drawOrder;
+    private final int stageWidth;
+    private final int stageHeight;
+    private final FitViewport viewport;
+    private final MonitorLayer monitorLayer;
+    private static final int MAX_SVG_LEVEL = 8;
+    private static final long MAX_SVG_PIXELS = 16_000_000L;
+    private final Map<String, SpriteTexture> textures = new HashMap<>();
+    private final Map<Target, TileTexture> tileTextures = new HashMap<>();
+    private final Set<Target> failedTilemaps = new HashSet<>();
     private final SpriteBatch batch = new SpriteBatch();
     private final PenExtension pen;
     private Texture penTexture;
     private long penRevision = -1;
     private int[] penArgb;
     private byte[] penRgba;
+    private Texture monitorTexture;
+    private long monitorRevision = -1;
+    private int[] monitorArgb;
+    private byte[] monitorRgba;
 
     public StageRenderer(Sb3Project project) {
         this(project, null);
@@ -40,19 +55,56 @@ public final class StageRenderer implements Disposable {
     public StageRenderer(Sb3Project project, PenExtension pen) {
         this.project = project;
         this.pen = pen;
-        // 舞台始终在角色后面，同层角色按工程顺序绘制。
-        drawOrder = project.targets.stream()
-            .sorted(Comparator.<Target, Boolean>comparing(target -> !target.isStage)
-                .thenComparingInt(target -> target.layerOrder))
-            .toList();
+        this.stageWidth = project.stageWidth;
+        this.stageHeight = project.stageHeight;
+        this.viewport = new FitViewport(stageWidth, stageHeight);
+        this.monitorLayer = new MonitorLayer(project);
         resize(Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
     }
 
     public void resize(int width, int height) {
         viewport.update(width, height, true);
+        if (pen != null) {
+            double dpr = Gdx.graphics.getWidth() > 0
+                ? Gdx.graphics.getBackBufferWidth() / (double) Math.max(1, Gdx.graphics.getWidth()) : 1.0;
+            double scale = viewport.getScreenWidth() * Math.max(1.0, dpr) / (double) stageWidth;
+            pen.setRasterScale(scale);
+        }
+    }
+
+    /** 将窗口屏幕坐标转换为 Scratch 舞台中心原点坐标。 */
+    public float stageX(int screenX, int screenY) {
+        return viewport.unproject(new com.badlogic.gdx.math.Vector2(screenX, screenY)).x - stageWidth / 2f;
+    }
+
+    public float stageY(int screenX, int screenY) {
+        return viewport.unproject(new com.badlogic.gdx.math.Vector2(screenX, screenY)).y - stageHeight / 2f;
+    }
+
+    /** 监视器滑块命中并开始拖动；坐标使用舞台中心原点。 */
+    public boolean pointerDown(float stageX, float stageY) {
+        return monitorLayer.beginDrag(stageX, stageY);
+    }
+
+    public void pointerMove(float stageX, float stageY) {
+        monitorLayer.drag(stageX, stageY);
+    }
+
+    public boolean pointerUp(float stageX, float stageY) {
+        return monitorLayer.endDrag(stageX, stageY);
+    }
+
+    /** 窗口失焦等打断指针操作时，取消监视器滑块拖动。 */
+    public void cancelPointer() {
+        monitorLayer.cancelDrag();
     }
 
     public void render() {
+        // 舞台始终在角色后面，角色按实时 layerOrder 绘制（go to front/back 会改层序）。
+        drawOrder = project.targets.stream()
+            .sorted(Comparator.<Target, Boolean>comparing(target -> !target.isStage)
+                .thenComparingInt(target -> target.layerOrder))
+            .toList();
         ScreenUtils.clear(0.13f, 0.14f, 0.16f, 1f);
         viewport.apply();
         Gdx.gl.glEnable(GL20.GL_SCISSOR_TEST);
@@ -60,16 +112,18 @@ public final class StageRenderer implements Disposable {
         try {
             ScreenUtils.clear(1, 1, 1, 1);
             updatePenTexture();
+            updateMonitorTexture();
             batch.setProjectionMatrix(viewport.getCamera().combined);
             batch.begin();
             try {
                 for (Target target : drawOrder) {
                     if (target.isStage) draw(target);
                 }
-                if (penTexture != null) batch.draw(penTexture, 0, 0, WIDTH, HEIGHT);
+                if (penTexture != null) batch.draw(penTexture, 0, 0, stageWidth, stageHeight);
                 for (Target target : drawOrder) {
                     if (!target.isStage) draw(target);
                 }
+                if (monitorTexture != null) batch.draw(monitorTexture, 0, 0, stageWidth, stageHeight);
             } finally {
                 batch.end();
             }
@@ -79,12 +133,18 @@ public final class StageRenderer implements Disposable {
     }
 
     private void updatePenTexture() {
-        if (pen == null || pen.revision() == penRevision) return;
-        if (penArgb == null) {
-            penArgb = new int[WIDTH * HEIGHT];
-            penRgba = new byte[WIDTH * HEIGHT * 4];
+        if (pen == null) return;
+        BufferedImage image = pen.image();
+        int width = image.getWidth();
+        int height = image.getHeight();
+        boolean resized = penTexture != null
+            && (penTexture.getWidth() != width || penTexture.getHeight() != height);
+        if (penTexture != null && pen.revision() == penRevision && !resized) return;
+        if (penArgb == null || penArgb.length != width * height) {
+            penArgb = new int[width * height];
+            penRgba = new byte[width * height * 4];
         }
-        pen.image().getRGB(0, 0, WIDTH, HEIGHT, penArgb, 0, WIDTH);
+        image.getRGB(0, 0, width, height, penArgb, 0, width);
         for (int index = 0; index < penArgb.length; index++) {
             int argb = penArgb[index];
             int offset = index * 4;
@@ -93,16 +153,53 @@ public final class StageRenderer implements Disposable {
             penRgba[offset + 2] = (byte) argb;
             penRgba[offset + 3] = (byte) (argb >>> 24);
         }
-        Pixmap pixels = new Pixmap(WIDTH, HEIGHT, Pixmap.Format.RGBA8888);
+        Pixmap pixels = new Pixmap(width, height, Pixmap.Format.RGBA8888);
         try {
             pixels.getPixels().put(penRgba).flip();
-            if (penTexture == null) {
+            if (penTexture == null || resized) {
+                if (penTexture != null) penTexture.dispose();
                 penTexture = new Texture(pixels);
                 penTexture.setFilter(Texture.TextureFilter.Linear, Texture.TextureFilter.Linear);
             } else {
                 penTexture.draw(pixels, 0, 0);
             }
             penRevision = pen.revision();
+        } finally {
+            pixels.dispose();
+        }
+    }
+
+    private void updateMonitorTexture() {
+        BufferedImage image = monitorLayer.render(pen != null ? pen.rasterScale() : 1.0);
+        int width = image.getWidth();
+        int height = image.getHeight();
+        boolean resized = monitorTexture != null
+            && (monitorTexture.getWidth() != width || monitorTexture.getHeight() != height);
+        if (monitorTexture != null && monitorLayer.revision() == monitorRevision && !resized) return;
+        if (monitorArgb == null || monitorArgb.length != width * height) {
+            monitorArgb = new int[width * height];
+            monitorRgba = new byte[width * height * 4];
+        }
+        image.getRGB(0, 0, width, height, monitorArgb, 0, width);
+        for (int index = 0; index < monitorArgb.length; index++) {
+            int argb = monitorArgb[index];
+            int offset = index * 4;
+            monitorRgba[offset] = (byte) (argb >>> 16);
+            monitorRgba[offset + 1] = (byte) (argb >>> 8);
+            monitorRgba[offset + 2] = (byte) argb;
+            monitorRgba[offset + 3] = (byte) (argb >>> 24);
+        }
+        Pixmap pixels = new Pixmap(width, height, Pixmap.Format.RGBA8888);
+        try {
+            pixels.getPixels().put(monitorRgba).flip();
+            if (monitorTexture == null || resized) {
+                if (monitorTexture != null) monitorTexture.dispose();
+                monitorTexture = new Texture(pixels);
+                monitorTexture.setFilter(Texture.TextureFilter.Linear, Texture.TextureFilter.Linear);
+            } else {
+                monitorTexture.draw(pixels, 0, 0);
+            }
+            monitorRevision = monitorLayer.revision();
         } finally {
             pixels.dispose();
         }
@@ -118,13 +215,79 @@ public final class StageRenderer implements Disposable {
     }
 
     private void draw(Target target) {
-        if ((!target.isStage && !target.visible) || target.costumes.isEmpty()) return;
+        if (!target.isStage && !target.visible) return;
+        double ghost = Double.isFinite(target.ghost) ? Math.max(0, Math.min(100, target.ghost)) : 0;
+        if (ghost >= 100) return;
+        if (!target.isStage && target.tilemap != null) {
+            TileTexture tilemap = tileTexture(target);
+            if (tilemap != null) {
+                // 瓦片地图以逻辑尺寸 1:1 生成，pivotY 从顶部向下，转换为 SpriteBatch 的底部原点。
+                drawSprite(target, tilemap.texture, tilemap.width, tilemap.height,
+                    tilemap.pivotX, tilemap.height - tilemap.pivotY, ghost);
+                return;
+            }
+        }
+        if (target.costumes.isEmpty()) return;
         Sb3Project.Costume costume = target.costumes.get(Math.floorMod(target.currentCostume, target.costumes.size()));
-        Texture texture = textures.computeIfAbsent(costume.md5ext, key -> loadTexture(costume));
-        if (texture == null) return;
+        boolean svg = "svg".equalsIgnoreCase(costume.dataFormat);
+        int rasterLevel = svg ? svgRasterLevel(target, costume) : 1;
+        SpriteTexture sprite = textures.computeIfAbsent(costume.md5ext + "@" + rasterLevel,
+            key -> loadTexture(costume, rasterLevel));
+        if (sprite == null) return;
+        Texture texture = sprite.texture;
 
-        float centerX = WIDTH / 2f;
-        float centerY = HEIGHT / 2f;
+        float resolution = costume.bitmapResolution;
+        if (!Float.isFinite(resolution) || resolution <= 0) resolution = 1;
+        float width;
+        float height;
+        float originX;
+        float originY;
+        if (svg && costume.hasViewBox()) {
+            // 矢量造型的逻辑尺寸与旋转中心只依赖 viewBox，与栅格纹理倍率无关。
+            width = costume.viewBoxWidth() / resolution;
+            height = costume.viewBoxHeight() / resolution;
+            originX = costume.logicalCenterX() / resolution;
+            // Scratch 的造型原点从顶部计算，SpriteBatch 从底部计算。
+            originY = height - costume.logicalCenterY() / resolution;
+        } else {
+            float logicalResolution = resolution * sprite.rasterScale;
+            width = texture.getWidth() / logicalResolution;
+            height = texture.getHeight() / logicalResolution;
+            originX = costume.pixelCenterX(texture.getWidth()) / logicalResolution;
+            originY = height - costume.pixelCenterY(texture.getHeight()) / logicalResolution;
+        }
+        drawSprite(target, texture, width, height, originX, originY, ghost);
+    }
+
+    /**
+     * 选择 SVG 纹理倍率：按角色当前显示尺寸与窗口像素密度向上取 2 的幂，
+     * 再受单张纹理尺寸与显存像素预算约束；位图造型固定为 1。
+     */
+    private int svgRasterLevel(Target target, Sb3Project.Costume costume) {
+        double sizeScale = target.isStage ? 1.0 : target.size / 100.0;
+        if (!Double.isFinite(sizeScale) || sizeScale <= 0) return 1;
+        double screenScale = viewport.getScreenWidth() / (double) stageWidth;
+        double backBufferScale = Gdx.graphics.getBackBufferWidth() / (double) Math.max(1, Gdx.graphics.getWidth());
+        double desired = sizeScale * Math.max(1.0, screenScale) * Math.max(1.0, backBufferScale);
+        int level = 1;
+        while (level < MAX_SVG_LEVEL && level < desired) level <<= 1;
+        if (costume.hasViewBox()) {
+            double baseWidth = costume.viewBoxWidth();
+            double baseHeight = costume.viewBoxHeight();
+            while (level > 1 && (baseWidth * level > SvgRasterizer.MAX_DIMENSION
+                || baseHeight * level > SvgRasterizer.MAX_DIMENSION
+                || baseWidth * baseHeight * level * level > MAX_SVG_PIXELS)) {
+                level >>= 1;
+            }
+        }
+        return level;
+    }
+
+    private void drawSprite(Target target, Texture texture, float width, float height,
+                            float originX, float originY, double ghost) {
+        if (!Float.isFinite(originX) || !Float.isFinite(originY)) return;
+        float centerX = stageWidth / 2f;
+        float centerY = stageHeight / 2f;
         float scaleX = 1;
         float scaleY = 1;
         float rotation = 0;
@@ -139,25 +302,71 @@ public final class StageRenderer implements Disposable {
             }
         }
         if (!Float.isFinite(centerX) || !Float.isFinite(centerY) || !Float.isFinite(scaleX) || !Float.isFinite(rotation)) return;
-
-        float resolution = costume.bitmapResolution;
-        if (!Float.isFinite(resolution) || resolution <= 0) resolution = 1;
-        float width = texture.getWidth() / resolution;
-        float height = texture.getHeight() / resolution;
-        float originX = costume.rotationCenterX / resolution;
-        // Scratch 的造型原点从顶部计算，SpriteBatch 从底部计算。
-        float originY = height - costume.rotationCenterY / resolution;
-        if (!Float.isFinite(originX) || !Float.isFinite(originY)) return;
+        if (width <= 0 || height <= 0) return;
+        if (Boolean.getBoolean("javedi.debug.draw")) {
+            System.err.printf(java.util.Locale.ROOT, "draw %s tex=%dx%d center=%.1f,%.1f origin=%.1f,%.1f size=%.1fx%.1f scale=%.2f pos=%.1f,%.1f rot=%.1f%n",
+                target.name, texture.getWidth(), texture.getHeight(), centerX, centerY, originX, originY,
+                width, height, scaleX, viewport.getWorldHeight(), centerX - originX, centerY - originY, rotation);
+        }
+        batch.setColor(1f, 1f, 1f, (float) (1 - ghost / 100.0));
         batch.draw(texture, centerX - originX, centerY - originY, originX, originY,
             width, height, scaleX, scaleY, rotation, 0, 0, texture.getWidth(), texture.getHeight(), false, false);
+        batch.setColor(1f, 1f, 1f, 1f);
     }
 
-    private Texture loadTexture(Sb3Project.Costume costume) {
+    private TileTexture tileTexture(Target target) {
+        TileTexture cached = tileTextures.get(target);
+        if (cached != null) return cached;
+        if (failedTilemaps.contains(target)) return null;
+        try {
+            TilemapRasterizer.Result result = TilemapRasterizer.rasterize(project, target);
+            if (result == null) {
+                failedTilemaps.add(target);
+                return null;
+            }
+            BufferedImage image = result.image();
+            int width = image.getWidth();
+            int height = image.getHeight();
+            int[] argb = new int[width * height];
+            byte[] rgba = new byte[width * height * 4];
+            image.getRGB(0, 0, width, height, argb, 0, width);
+            for (int index = 0; index < argb.length; index++) {
+                int value = argb[index];
+                int offset = index * 4;
+                rgba[offset] = (byte) (value >>> 16);
+                rgba[offset + 1] = (byte) (value >>> 8);
+                rgba[offset + 2] = (byte) value;
+                rgba[offset + 3] = (byte) (value >>> 24);
+            }
+            Pixmap pixels = new Pixmap(width, height, Pixmap.Format.RGBA8888);
+            Texture texture;
+            try {
+                pixels.getPixels().put(rgba).flip();
+                texture = new Texture(pixels);
+                texture.setFilter(Texture.TextureFilter.Nearest, Texture.TextureFilter.Nearest);
+            } finally {
+                pixels.dispose();
+            }
+            TileTexture loaded = new TileTexture(texture, width, height, result.pivotX(), result.pivotY());
+            tileTextures.put(target, loaded);
+            return loaded;
+        } catch (IOException | RuntimeException e) {
+            failedTilemaps.add(target);
+            System.err.println("javedi: 瓦片地图 " + target.name + " 解析失败，回退普通造型: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private record TileTexture(Texture texture, float width, float height, float pivotX, float pivotY) {
+    }
+
+    private SpriteTexture loadTexture(Sb3Project.Costume costume, int rasterLevel) {
         byte[] bytes = project.asset(costume.md5ext);
         if (bytes == null) throw new IllegalArgumentException("缺少造型资源 " + costume.md5ext);
         try {
-            if ("svg".equalsIgnoreCase(costume.dataFormat)) {
-                bytes = SvgRasterizer.png(bytes);
+            boolean svg = "svg".equalsIgnoreCase(costume.dataFormat);
+            if (svg) {
+                bytes = SvgRasterizer.png(bytes, rasterLevel);
             } else if (!"png".equalsIgnoreCase(costume.dataFormat)) {
                 throw new IOException("不支持的造型格式 " + costume.dataFormat);
             }
@@ -166,13 +375,16 @@ public final class StageRenderer implements Disposable {
             try {
                 Texture texture = new Texture(image);
                 texture.setFilter(Texture.TextureFilter.Linear, Texture.TextureFilter.Linear);
-                return texture;
+                return new SpriteTexture(texture, svg ? rasterLevel : 1);
             } finally {
                 image.dispose();
             }
         } catch (IOException | RuntimeException e) {
             throw new IllegalArgumentException("加载造型 " + costume.name + " (" + costume.md5ext + ") 失败: " + e.getMessage(), e);
         }
+    }
+
+    private record SpriteTexture(Texture texture, float rasterScale) {
     }
 
     private static void checkPngDimensions(byte[] png) throws IOException {
@@ -194,9 +406,12 @@ public final class StageRenderer implements Disposable {
 
     @Override
     public void dispose() {
-        for (Texture texture : textures.values()) texture.dispose();
+        for (SpriteTexture texture : textures.values()) texture.texture.dispose();
         textures.clear();
+        for (TileTexture texture : tileTextures.values()) texture.texture.dispose();
+        tileTextures.clear();
         if (penTexture != null) penTexture.dispose();
+        if (monitorTexture != null) monitorTexture.dispose();
         batch.dispose();
     }
 }

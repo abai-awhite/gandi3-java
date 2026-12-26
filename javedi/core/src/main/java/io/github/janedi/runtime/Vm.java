@@ -1,28 +1,45 @@
 package io.github.janedi.runtime;
 
+import com.badlogic.gdx.utils.JsonReader;
 import com.badlogic.gdx.utils.JsonValue;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Random;
 import java.util.Set;
 
 public final class Vm {
     private static final int BUDGET = 10000;
+    /** 按下后指针移动超过该舞台距离即视为拖动，松开时不再触发点击帽。 */
+    private static final double DRAG_THRESHOLD = 2.0;
+    /** 对齐 Gandi Sequencer.WARP_TIME：warp 线程单次运行最多占用 500ms。 */
+    private static final long WARP_TIME_NANOS = 500_000_000L;
+    private static final int WARP_SAFETY_OPS = 20_000_000;
     private final Sb3Project project;
     private final List<ThreadState> threads = new ArrayList<>();
     private final Set<String> keys = new HashSet<>();
     public final Set<String> unsupportedOpcodes = new LinkedHashSet<>();
     private final Random random = new Random();
     private final BlockRegistry extensions = new BlockRegistry();
-    private final PenExtension pen = new PenExtension(extensions);
+    private final PenExtension pen;
+    private final ScratchGeometry geometry;
+    private final CollisionShapes collisionShapes;
     private int evaluationBudget;
+    private double mouseX;
+    private double mouseY;
+    private boolean mouseDown;
+    private Sb3Project.Target mousePressTarget;
+    private double mousePressX;
+    private double mousePressY;
+    private boolean mouseDragged;
 
     private static final class Frame {
         String next;
@@ -30,28 +47,48 @@ public final class Vm {
         int remaining;
         boolean forever;
         boolean loop;
+        boolean warp;
+        JsonValue condition;
+        boolean checkCondition;
+        Sb3Project.Target blockTarget;
+        Map<String, Object> parameters;
+        String procedure;
 
-        Frame(String next) {
+        Frame(String next, Sb3Project.Target blockTarget) {
             this.next = next;
+            this.blockTarget = blockTarget;
+            parameters = Map.of();
+        }
+
+        Frame(String next, Frame parent) {
+            this(next, parent.blockTarget);
+            parameters = parent.parameters;
+            warp = parent.warp;
         }
     }
 
     private static final class ThreadState {
         final Sb3Project.Target target;
+        final String hatOpcode;
         final Deque<Frame> stack = new ArrayDeque<>();
         double wait;
         boolean stopped;
 
-        ThreadState(Sb3Project.Target target, String next) {
+        ThreadState(Sb3Project.Target target, String next, String hatOpcode) {
             this.target = target;
-            stack.push(new Frame(next));
+            this.hatOpcode = hatOpcode;
+            stack.push(new Frame(next, target));
         }
     }
 
     public Vm(Sb3Project project) {
         this.project = Objects.requireNonNull(project);
+        this.pen = new PenExtension(extensions, project.stageWidth, project.stageHeight);
+        this.geometry = new ScratchGeometry(project);
+        this.collisionShapes = new CollisionShapes();
         new StringsExtension(extensions);
         new ComparisonsExtension(extensions);
+        new CoreBlocksExtension(extensions, this);
     }
 
     public BlockRegistry extensions() {
@@ -62,9 +99,118 @@ public final class Vm {
         return pen;
     }
 
+    public void mousePosition(float x, float y) {
+        if (!Float.isFinite(x) || !Float.isFinite(y)) return;
+        if (mouseDown && !mouseDragged) {
+            double dx = x - mousePressX;
+            double dy = y - mousePressY;
+            if (dx * dx + dy * dy > DRAG_THRESHOLD * DRAG_THRESHOLD) mouseDragged = true;
+        }
+        mouseX = x;
+        mouseY = y;
+    }
+
+    /** 左键按下/松开；按 Gandi Mouse 语义在点击位置触发角色/舞台点击帽。 */
+    public void mouseButton(boolean down) {
+        boolean wasDown = mouseDown;
+        mouseDown = down;
+        if (down && !wasDown) {
+            mousePressX = mouseX;
+            mousePressY = mouseY;
+            mouseDragged = false;
+            mousePressTarget = pickTarget(mouseX, mouseY);
+            // 不可拖动角色在按下时触发；可拖动角色等松开且未拖动时再触发。
+            if (mousePressTarget != null && !mousePressTarget.draggable) {
+                activateClickHats(mousePressTarget);
+            }
+        } else if (!down && wasDown) {
+            Sb3Project.Target pressed = mousePressTarget;
+            boolean dragged = mouseDragged;
+            mousePressTarget = null;
+            mouseDragged = false;
+            if (pressed != null && pressed.draggable && !dragged && insideStage()) {
+                activateClickHats(pressed);
+            }
+        }
+    }
+
+    /** 窗口失焦、暂停等场景清空输入状态，且不触发点击帽。 */
+    public void clearInput() {
+        keys.clear();
+        mouseDown = false;
+        mousePressTarget = null;
+        mouseDragged = false;
+    }
+
+    private boolean insideStage() {
+        return mouseX >= -project.stageWidth / 2.0 && mouseX <= project.stageWidth / 2.0
+            && mouseY >= -project.stageHeight / 2.0 && mouseY <= project.stageHeight / 2.0;
+    }
+
+    /** 舞台最上层可见角色（按 layerOrder，与绘制顺序一致）；没点到角色则返回舞台。 */
+    private Sb3Project.Target pickTarget(double x, double y) {
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !insideStage()) return null;
+        Sb3Project.Target stage = null;
+        Sb3Project.Target best = null;
+        for (Sb3Project.Target target : project.targets) {
+            if (target.isStage) {
+                if (stage == null) stage = target;
+                continue;
+            }
+            if (!target.visible || target.costumes.isEmpty()) continue;
+            double ghost = Double.isFinite(target.ghost) ? Math.max(0, Math.min(100, target.ghost)) : 0;
+            if (ghost >= 100) continue;
+            if (best != null && target.layerOrder < best.layerOrder) continue;
+            // 对齐 Gandi renderer.pick：按可见像素轮廓选取，不用手绘碰撞体。
+            if (geometry.touchingPoint(target, x, y)) best = target;
+        }
+        return best != null ? best : stage;
+    }
+
+    /** Gandi Mouse._activateClickHats：两种点击帽都只在该 target 上启动并重启旧线程。 */
+    private void activateClickHats(Sb3Project.Target target) {
+        startHats("event_whenthisspriteclicked", null, target, true);
+        startHats("event_whenstageclicked", null, target, true);
+    }
+
+    public double mouseX() {
+        return mouseX;
+    }
+
+    public double mouseY() {
+        return mouseY;
+    }
+
+    public boolean mouseDown() {
+        return mouseDown;
+    }
+
+    boolean touching(Sb3Project.Target target, String menu) {
+        if ("_edge_".equals(menu)) return geometry.touchingEdge(target);
+        // Gandi 碰撞索引语义：自己不可见一律碰不到；对方不可见也跳过。
+        if (!target.visible) return false;
+        if ("_mouse_".equals(menu)) {
+            Boolean shapes = collisionShapes.touchingPoint(target, mouseX, mouseY);
+            return shapes != null ? shapes : geometry.touchingPoint(target, mouseX, mouseY);
+        }
+        Sb3Project.Target other = null;
+        for (Sb3Project.Target candidate : project.targets) {
+            if (!candidate.isStage && candidate.name.equals(menu)) {
+                other = candidate;
+                break;
+            }
+        }
+        if (other == null || !other.visible) return false;
+        // 双方都有作者手绘碰撞体时按形状判定（Gandi 快路径），否则回退像素判定。
+        Boolean shapes = collisionShapes.touching(target, other);
+        return shapes != null ? shapes : geometry.touching(target, other);
+    }
+
     public void greenFlag() {
         threads.clear();
         keys.clear();
+        mousePressTarget = null;
+        mouseDragged = false;
         unsupportedOpcodes.clear();
         for (Sb3Project.Target target : project.targets) {
             target.reset();
@@ -88,7 +234,15 @@ public final class Vm {
     }
 
     private void startHats(String opcode, String value) {
+        startHats(opcode, value, null, false);
+    }
+
+    private void startHats(String opcode, String value, Sb3Project.Target only, boolean restart) {
         for (Sb3Project.Target target : project.targets) {
+            if (only != null && target != only) {
+                continue;
+            }
+            boolean cleared = false;
             for (JsonValue block : target.blocks.values()) {
                 if (!opcode.equals(block.getString("opcode", ""))) {
                     continue;
@@ -101,7 +255,11 @@ public final class Vm {
                 }
                 String next = block.getString("next", null);
                 if (next != null) {
-                    threads.add(new ThreadState(target, next));
+                    if (restart && !cleared) {
+                        threads.removeIf(thread -> thread.target == target && opcode.equals(thread.hatOpcode));
+                        cleared = true;
+                    }
+                    threads.add(new ThreadState(target, next, opcode));
                 }
             }
         }
@@ -122,27 +280,60 @@ public final class Vm {
                 }
             }
             int threadBudget = Math.max(1, budget / (scheduled - index));
-            while (!thread.stopped && !thread.stack.isEmpty() && budget > 0 && threadBudget > 0) {
-                budget--;
-                threadBudget--;
+            long warpDeadline = 0;
+            int warpOps = 0;
+            while (!thread.stopped && !thread.stack.isEmpty()) {
+                Frame frame = thread.stack.peek();
+                if (frame.warp) {
+                    if (warpOps == 0) warpDeadline = System.nanoTime() + WARP_TIME_NANOS;
+                    if ((warpOps & 0xFF) == 0
+                        && (warpOps >= WARP_SAFETY_OPS || System.nanoTime() >= warpDeadline)) break;
+                    warpOps++;
+                } else {
+                    if (budget <= 0 || threadBudget <= 0) break;
+                    budget--;
+                    threadBudget--;
+                }
                 if (thread.stack.size() > 1024) {
                     unsupportedOpcodes.add("runtime_stack_limit");
                     thread.stopped = true;
                     break;
                 }
-                Frame frame = thread.stack.peek();
                 if (frame.next == null) {
+                    if (frame.condition != null) {
+                        if (frame.checkCondition) {
+                            evaluationBudget = 1000;
+                            if (bool(input(thread, frame.condition, "CONDITION"))) {
+                                thread.stack.pop();
+                                continue;
+                            }
+                            if (!frame.loop) {
+                                break;
+                            }
+                            frame.next = frame.body;
+                            frame.checkCondition = false;
+                            continue;
+                        }
+                        frame.checkCondition = true;
+                        if (!frame.warp) {
+                            break;
+                        }
+                        continue;
+                    }
                     if (frame.forever || --frame.remaining > 0) {
                         frame.next = frame.body;
-                        break;
+                        if (!frame.warp) {
+                            break;
+                        }
+                        continue;
                     }
                     thread.stack.pop();
-                    if (frame.loop) {
+                    if (frame.loop && !frame.warp) {
                         break;
                     }
                     continue;
                 }
-                JsonValue block = thread.target.blocks.get(frame.next);
+                JsonValue block = frame.blockTarget.blocks.get(frame.next);
                 if (block == null) {
                     frame.next = null;
                     continue;
@@ -200,8 +391,23 @@ public final class Vm {
                 thread.wait = Math.max(0, num(input(thread, block, "DURATION")));
                 return true;
             }
+            case "procedures_call" -> {
+                return callProcedure(thread, block);
+            }
+            case "control_repeat_until", "control_wait_until" -> {
+                if (!bool(input(thread, block, "CONDITION"))) {
+                    Frame frame = new Frame(reference(block, "SUBSTACK"), thread.stack.peek());
+                    frame.loop = opcode.equals("control_repeat_until");
+                    frame.body = frame.loop ? frame.next : null;
+                    frame.next = frame.body;
+                    frame.condition = block;
+                    frame.checkCondition = !frame.loop;
+                    thread.stack.push(frame);
+                    return !frame.loop;
+                }
+            }
             case "control_repeat", "control_forever" -> {
-                Frame loop = new Frame(reference(block, "SUBSTACK"));
+                Frame loop = new Frame(reference(block, "SUBSTACK"), thread.stack.peek());
                 loop.body = loop.next;
                 loop.loop = true;
                 loop.forever = opcode.equals("control_forever");
@@ -219,7 +425,7 @@ public final class Vm {
                     branch = reference(block, "SUBSTACK2");
                 }
                 if (branch != null) {
-                    thread.stack.push(new Frame(branch));
+                    thread.stack.push(new Frame(branch, thread.stack.peek()));
                 }
             }
             case "control_stop" -> {
@@ -258,6 +464,99 @@ public final class Vm {
         }
         if (target.x != oldX || target.y != oldY) pen.moved(target, oldX, oldY);
         return false;
+    }
+
+    private record Procedure(Sb3Project.Target target, JsonValue definition, JsonValue mutation) { }
+
+    private Procedure findProcedure(Sb3Project.Target target, String code) {
+        for (JsonValue definition : target.blocks.values()) {
+            if (!definition.getString("opcode", "").equals("procedures_definition")) {
+                continue;
+            }
+            JsonValue prototype = target.blocks.get(reference(definition, "custom_block"));
+            JsonValue mutation = prototype == null ? null : prototype.get("mutation");
+            if (mutation != null && mutation.getString("proccode", "").equals(code)) {
+                return new Procedure(target, definition, mutation);
+            }
+        }
+        return null;
+    }
+
+    private boolean callProcedure(ThreadState thread, JsonValue block) {
+        JsonValue callMutation = block.get("mutation");
+        String code = callMutation == null ? "" : callMutation.getString("proccode", "");
+        Frame caller = thread.stack.peek();
+        Procedure procedure = null;
+        if (mutationFlag(callMutation, "isglobal")) {
+            // Gandi 全局过程按 runtime.targets 顺序查找，不检查定义上的 isglobal 标记。
+            for (Sb3Project.Target target : project.targets) {
+                procedure = findProcedure(target, code);
+                if (procedure != null) break;
+            }
+        } else {
+            procedure = findProcedure(caller.blockTarget, code);
+        }
+        if (procedure == null) {
+            unsupportedOpcodes.add("procedures_call_missing_definition");
+            return false;
+        }
+        JsonValue mutation = procedure.mutation;
+        if (mutationFlag(mutation, "async") || mutationFlag(mutation, "isreporter")
+            || mutation.getString("returntype", "").equals("string")
+            || mutation.getString("returntype", "").equals("boolean")
+            || code.matches("(?s).*%[cp].*")) {
+            unsupportedOpcodes.add("procedures_call_unsupported_mutation");
+            return false;
+        }
+        JsonValue ids = mutationArray(mutation, "argumentids");
+        JsonValue names = mutationArray(mutation, "argumentnames");
+        JsonValue defaults = mutationArray(mutation, "argumentdefaults");
+        if (ids == null || names == null || defaults == null) {
+            return false;
+        }
+        Map<String, Object> parameters = new LinkedHashMap<>();
+        JsonValue inputs = block.get("inputs");
+        for (int index = 0; index < ids.size && index < names.size; index++) {
+            String id = ids.getString(index);
+            JsonValue descriptor = inputs == null ? null : inputs.get(id);
+            Object value = descriptor == null || descriptor.size < 2
+                ? index < defaults.size ? Sb3Project.scalar(defaults.get(index)) : ""
+                : input(thread, block, id);
+            parameters.put(names.getString(index), value);
+        }
+        Frame frame = new Frame(procedure.definition.getString("next", null), procedure.target);
+        frame.parameters = parameters;
+        frame.procedure = code;
+        frame.warp = caller.warp || mutationFlag(mutation, "warp");
+        boolean recursive = false;
+        for (Frame ancestor : thread.stack) {
+            if (code.equals(ancestor.procedure) && ancestor.blockTarget == procedure.target) {
+                recursive = true;
+                break;
+            }
+        }
+        thread.stack.push(frame);
+        return recursive && !frame.warp;
+    }
+
+    private JsonValue mutationArray(JsonValue mutation, String name) {
+        JsonValue value = mutation.get(name);
+        if (value == null) {
+            return new JsonValue(JsonValue.ValueType.array);
+        }
+        try {
+            JsonValue array = value.isString() ? new JsonReader().parse(value.asString()) : value;
+            if (array.isArray()) {
+                return array;
+            }
+        } catch (RuntimeException ignored) {
+        }
+        unsupportedOpcodes.add("procedures_call_invalid_mutation");
+        return null;
+    }
+
+    private static boolean mutationFlag(JsonValue mutation, String name) {
+        return mutation != null && mutation.getString(name, "false").equalsIgnoreCase("true");
     }
 
     private Object input(ThreadState thread, JsonValue block, String name) {
@@ -301,7 +600,7 @@ public final class Vm {
         if (!value.isString()) {
             return Sb3Project.scalar(value);
         }
-        JsonValue block = thread.target.blocks.get(value.asString());
+        JsonValue block = thread.stack.peek().blockTarget.blocks.get(value.asString());
         if (block == null) {
             return "";
         }
@@ -309,6 +608,13 @@ public final class Vm {
         return switch (opcode) {
             case "math_number", "math_integer", "math_whole_number", "math_positive_number", "math_angle" -> field(block, "NUM", 0);
             case "text" -> field(block, "TEXT", 0);
+            case "argument_reporter_string_number", "argument_reporter_boolean" ->
+                thread.stack.peek().parameters.getOrDefault(field(block, "VALUE", 0), 0);
+            case "sensing_keyoptions" -> field(block, "KEY_OPTION", 0);
+            case "sensing_keypressed" -> {
+                String key = String.valueOf(nested(thread, block, "KEY_OPTION", depth)).toLowerCase(Locale.ROOT);
+                yield key.equals("any") ? !keys.isEmpty() : keys.contains(key);
+            }
             case "event_broadcast_menu" -> field(block, "BROADCAST_OPTION", 0);
             case "looks_costume" -> field(block, "COSTUME", 0);
             case "data_variable" -> {

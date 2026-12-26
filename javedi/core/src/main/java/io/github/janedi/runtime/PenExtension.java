@@ -23,10 +23,12 @@ import java.util.Map;
 
 /** VM 的持久画笔层，坐标原点在舞台中心，图像的行从顶部开始。 */
 public final class PenExtension {
-    private static final int WIDTH = 480;
-    private static final int HEIGHT = 360;
     private static final int MAX_COSTUME_DIMENSION = 4096;
+    private static final long MAX_RASTER_PIXELS = 16_777_216L;
+    private static final int MAX_RASTER_DIMENSION = 8192;
     private static final int MAX_CACHED_COSTUMES = 256;
+    private static final int MAX_SVG_LEVEL = 8;
+    private static final long MAX_SVG_PIXELS = 16_777_216L;
     private static final long MAX_CACHED_PIXELS = 4096L * 4096;
     private static final double MAX_RASTER_COORDINATE = 1_000_000;
 
@@ -43,11 +45,25 @@ public final class PenExtension {
 
     private final Map<Sb3Project.Target, State> states = new IdentityHashMap<>();
     private final LinkedHashMap<String, BufferedImage> costumes = new LinkedHashMap<>(16, 0.75f, true);
-    private final BufferedImage layer = new BufferedImage(WIDTH, HEIGHT, BufferedImage.TYPE_INT_ARGB);
+    private final int width;
+    private final int height;
+    private BufferedImage layer;
+    private int rasterWidth;
+    private int rasterHeight;
+    private double rasterScale = 1;
     private long cachedPixels;
     private long revision;
 
     public PenExtension(BlockRegistry registry) {
+        this(registry, 480, 360);
+    }
+
+    public PenExtension(BlockRegistry registry, int width, int height) {
+        this.width = Math.max(1, width);
+        this.height = Math.max(1, height);
+        layer = new BufferedImage(this.width, this.height, BufferedImage.TYPE_INT_ARGB);
+        rasterWidth = this.width;
+        rasterHeight = this.height;
         registry.command("pen_clear", context -> clear());
         registry.command("pen_stamp", context -> stamp(context.project(), context.target()));
         registry.command("pen_stampSprite", this::stampSprite);
@@ -78,6 +94,72 @@ public final class PenExtension {
         return revision;
     }
 
+    public int logicalWidth() {
+        return width;
+    }
+
+    public int logicalHeight() {
+        return height;
+    }
+
+    public int rasterWidth() {
+        return rasterWidth;
+    }
+
+    public int rasterHeight() {
+        return rasterHeight;
+    }
+
+    public double rasterScale() {
+        return rasterScale;
+    }
+
+    /**
+     * 调整画笔位图相对舞台逻辑像素的采样倍率，使高分辨率窗口下的笔迹仍按
+     * 实际显示列数绘制。已有笔迹会重采样保留。
+     */
+    public void setRasterScale(double scale) {
+        if (!Double.isFinite(scale) || scale <= 0) return;
+        double desired = Math.max(1.0, Math.min(8.0, scale));
+        int nextWidth = (int) Math.max(1, Math.min(MAX_RASTER_DIMENSION, Math.round(width * desired)));
+        int nextHeight = (int) Math.max(1, Math.min(MAX_RASTER_DIMENSION, Math.round(height * desired)));
+        while ((long) nextWidth * nextHeight > MAX_RASTER_PIXELS && desired > 1.0) {
+            desired = Math.max(1.0, desired * 0.9);
+            nextWidth = (int) Math.max(1, Math.min(MAX_RASTER_DIMENSION, Math.round(width * desired)));
+            nextHeight = (int) Math.max(1, Math.min(MAX_RASTER_DIMENSION, Math.round(height * desired)));
+        }
+        if (nextWidth == rasterWidth && nextHeight == rasterHeight) return;
+        BufferedImage resized = new BufferedImage(nextWidth, nextHeight, BufferedImage.TYPE_INT_ARGB);
+        Graphics2D graphics = resized.createGraphics();
+        try {
+            graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+            graphics.drawImage(layer, 0, 0, nextWidth, nextHeight, null);
+        } finally {
+            graphics.dispose();
+        }
+        layer = resized;
+        rasterWidth = nextWidth;
+        rasterHeight = nextHeight;
+        rasterScale = nextWidth / (double) width;
+        revision++;
+    }
+
+    private double scaleX() {
+        return rasterWidth / (double) width;
+    }
+
+    private double scaleY() {
+        return rasterHeight / (double) height;
+    }
+
+    private double mapX(double stageX) {
+        return (stageX + width / 2.0) * scaleX();
+    }
+
+    private double mapY(double stageY) {
+        return (height / 2.0 - stageY) * scaleY();
+    }
+
     public void moved(Sb3Project.Target target, float oldX, float oldY) {
         if (oldX == target.x && oldY == target.y) return;
         State pen = states.get(target);
@@ -92,7 +174,7 @@ public final class PenExtension {
         Graphics2D graphics = layer.createGraphics();
         try {
             graphics.setComposite(AlphaComposite.Clear);
-            graphics.fillRect(0, 0, WIDTH, HEIGHT);
+            graphics.fillRect(0, 0, rasterWidth, rasterHeight);
         } finally {
             graphics.dispose();
         }
@@ -113,31 +195,33 @@ public final class PenExtension {
             || !Double.isFinite(x1) || !Double.isFinite(y1)) return;
 
         double offset = diameter == 1 || diameter == 3 ? 0.5 : 0;
-        x0 += WIDTH / 2.0 + offset;
-        x1 += WIDTH / 2.0 + offset;
-        y0 = HEIGHT / 2.0 - y0 - offset;
-        y1 = HEIGHT / 2.0 - y1 - offset;
-        double radius = diameter / 2;
-        if (Math.max(x0, x1) + radius < 0 || Math.min(x0, x1) - radius > WIDTH
-            || Math.max(y0, y1) + radius < 0 || Math.min(y0, y1) - radius > HEIGHT) return;
+        double pixelScale = scaleX();
+        double px0 = mapX(x0 + offset);
+        double px1 = mapX(x1 + offset);
+        double py0 = mapY(y0 + offset);
+        double py1 = mapY(y1 + offset);
+        double diameterPixels = diameter * pixelScale;
+        double radius = diameterPixels / 2;
+        if (Math.max(px0, px1) + radius < 0 || Math.min(px0, px1) - radius > rasterWidth
+            || Math.max(py0, py1) + radius < 0 || Math.min(py0, py1) - radius > rasterHeight) return;
         if ((float) diameter == 0) return;
 
         Graphics2D graphics = layer.createGraphics();
         try {
             graphics.setComposite(AlphaComposite.SrcOver);
-            if (diameter > MAX_RASTER_COORDINATE || Math.abs(x0) > MAX_RASTER_COORDINATE
-                || Math.abs(x1) > MAX_RASTER_COORDINATE || Math.abs(y0) > MAX_RASTER_COORDINATE
-                || Math.abs(y1) > MAX_RASTER_COORDINATE) {
-                drawLargeLine(graphics, x0, y0, x1, y1, radius, pen.rgb, alpha);
+            if (diameter > MAX_RASTER_COORDINATE || Math.abs(px0) > MAX_RASTER_COORDINATE
+                || Math.abs(px1) > MAX_RASTER_COORDINATE || Math.abs(py0) > MAX_RASTER_COORDINATE
+                || Math.abs(py1) > MAX_RASTER_COORDINATE) {
+                drawLargeLine(graphics, px0, py0, px1, py1, radius, pen.rgb, alpha);
             } else {
                 graphics.setColor(new Color(alpha << 24 | pen.rgb, true));
                 graphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 graphics.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
-                if (x0 == x1 && y0 == y1) {
-                    graphics.fill(new Ellipse2D.Double(x0 - radius, y0 - radius, diameter, diameter));
+                if (px0 == px1 && py0 == py1) {
+                    graphics.fill(new Ellipse2D.Double(px0 - radius, py0 - radius, diameterPixels, diameterPixels));
                 } else {
-                    var stroke = new BasicStroke((float) diameter, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND);
-                    graphics.fill(stroke.createStrokedShape(new Line2D.Double(x0, y0, x1, y1)));
+                    var stroke = new BasicStroke((float) diameterPixels, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND);
+                    graphics.fill(stroke.createStrokedShape(new Line2D.Double(px0, py0, px1, py1)));
                 }
             }
         } finally {
@@ -147,7 +231,7 @@ public final class PenExtension {
     }
 
     /** 将极大的线限制在舞台大小的光栅中，避免把超大坐标传给 Java2D 的描边器。 */
-    private static void drawLargeLine(Graphics2D graphics, double x0, double y0, double x1, double y1,
+    private void drawLargeLine(Graphics2D graphics, double x0, double y0, double x1, double y1,
                                       double radius, int rgb, int alpha) {
         double dx = x1 - x0;
         double dy = y1 - y0;
@@ -155,10 +239,10 @@ public final class PenExtension {
         double ux = length == 0 ? 1 : dx / length;
         double uy = length == 0 ? 0 : dy / length;
         double normalOffset = x0 * uy - y0 * ux;
-        BufferedImage stroke = new BufferedImage(WIDTH, HEIGHT, BufferedImage.TYPE_INT_ARGB);
+        BufferedImage stroke = new BufferedImage(rasterWidth, rasterHeight, BufferedImage.TYPE_INT_ARGB);
         int[] pixels = ((DataBufferInt) stroke.getRaster().getDataBuffer()).getData();
-        for (int y = 0; y < HEIGHT; y++) {
-            for (int x = 0; x < WIDTH; x++) {
+        for (int y = 0; y < rasterHeight; y++) {
+            for (int x = 0; x < rasterWidth; x++) {
                 double px = x + 0.5;
                 double py = y + 0.5;
                 double along = (px - x0) * ux + (py - y0) * uy;
@@ -167,7 +251,7 @@ public final class PenExtension {
                 else if (along >= length) distance = Math.hypot(px - x1, py - y1);
                 else distance = Math.abs(px * uy - py * ux - normalOffset);
                 int coverage = (int) Math.round(alpha * clamp(radius + 0.5 - distance, 0, 1));
-                if (coverage > 0) pixels[y * WIDTH + x] = coverage << 24 | rgb;
+                if (coverage > 0) pixels[y * rasterWidth + x] = coverage << 24 | rgb;
             }
         }
         graphics.drawImage(stroke, 0, 0, null);
@@ -193,8 +277,7 @@ public final class PenExtension {
         double x = target.isStage ? 0 : target.x;
         double y = target.isStage ? 0 : target.y;
         double scale = target.isStage ? 1 : target.size / 100.0;
-        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(scale) || scale == 0
-            || !Float.isFinite(costume.rotationCenterX) || !Float.isFinite(costume.rotationCenterY)) return;
+        if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(scale) || scale == 0) return;
         double resolution = Float.isFinite(costume.bitmapResolution) && costume.bitmapResolution > 0
             ? costume.bitmapResolution : 1;
         double rotation = 0;
@@ -208,14 +291,22 @@ public final class PenExtension {
         }
         if (!Double.isFinite(rotation)) return;
 
-        BufferedImage bitmap = costumeImage(project, costume);
+        boolean svg = "svg".equalsIgnoreCase(costume.dataFormat);
+        int rasterLevel = svg ? svgRasterLevel(costume, scale) : 1;
+        BufferedImage bitmap = costumeImage(project, costume, rasterLevel);
         if (bitmap == null) return;
-        var transform = AffineTransform.getTranslateInstance(WIDTH / 2.0 + x, HEIGHT / 2.0 - y);
+        float centerX = costume.pixelCenterX(bitmap.getWidth());
+        float centerY = costume.pixelCenterY(bitmap.getHeight());
+        if (!Float.isFinite(centerX) || !Float.isFinite(centerY)) return;
+        double logicalResolution = resolution * (svg ? rasterLevel : 1);
+        AffineTransform transform = new AffineTransform();
+        transform.scale(scaleX(), scaleY());
+        transform.translate(width / 2.0 + x, height / 2.0 - y);
         transform.rotate(Math.toRadians(rotation));
-        transform.scale(scale * flip / resolution, scale / resolution);
-        transform.translate(-costume.rotationCenterX, -costume.rotationCenterY);
+        transform.scale(scale * flip / logicalResolution, scale / logicalResolution);
+        transform.translate(-centerX, -centerY);
         var bounds = transform.createTransformedShape(new Rectangle2D.Double(0, 0, bitmap.getWidth(), bitmap.getHeight())).getBounds2D();
-        if (!bounds.intersects(0, 0, WIDTH, HEIGHT)) return;
+        if (!bounds.intersects(0, 0, rasterWidth, rasterHeight)) return;
 
         Graphics2D graphics = layer.createGraphics();
         try {
@@ -228,11 +319,28 @@ public final class PenExtension {
         revision++;
     }
 
-    private BufferedImage costumeImage(Sb3Project project, Sb3Project.Costume costume) {
-        String key = costume.md5ext;
+    private int svgRasterLevel(Sb3Project.Costume costume, double sizeScale) {
+        if (!Double.isFinite(sizeScale) || sizeScale <= 0) return 1;
+        double desired = sizeScale * Math.max(1.0, scaleX());
+        int level = 1;
+        while (level < MAX_SVG_LEVEL && level < desired) level <<= 1;
+        if (costume.hasViewBox()) {
+            double baseWidth = costume.viewBoxWidth();
+            double baseHeight = costume.viewBoxHeight();
+            while (level > 1 && (baseWidth * level > MAX_COSTUME_DIMENSION
+                || baseHeight * level > MAX_COSTUME_DIMENSION
+                || baseWidth * baseHeight * level * level > MAX_SVG_PIXELS)) {
+                level >>= 1;
+            }
+        }
+        return level;
+    }
+
+    private BufferedImage costumeImage(Sb3Project project, Sb3Project.Costume costume, int rasterLevel) {
+        String key = costume.md5ext + "@" + rasterLevel;
         BufferedImage bitmap = costumes.get(key);
         if (bitmap != null || costumes.containsKey(key)) return bitmap;
-        bitmap = decodeCostume(project, costume);
+        bitmap = decodeCostume(project, costume, rasterLevel);
         long pixels = pixelCount(bitmap);
         var entries = costumes.values().iterator();
         while (!costumes.isEmpty() && (costumes.size() >= MAX_CACHED_COSTUMES || cachedPixels + pixels > MAX_CACHED_PIXELS)) {
@@ -248,11 +356,11 @@ public final class PenExtension {
         return bitmap == null ? 0 : (long) bitmap.getWidth() * bitmap.getHeight();
     }
 
-    private static BufferedImage decodeCostume(Sb3Project project, Sb3Project.Costume costume) {
+    private static BufferedImage decodeCostume(Sb3Project project, Sb3Project.Costume costume, int rasterLevel) {
         byte[] bytes = project.asset(costume.md5ext);
         if (bytes == null) return null;
         try {
-            if ("svg".equalsIgnoreCase(costume.dataFormat)) bytes = SvgRasterizer.png(bytes);
+            if ("svg".equalsIgnoreCase(costume.dataFormat)) bytes = SvgRasterizer.png(bytes, rasterLevel);
             else if (!"png".equalsIgnoreCase(costume.dataFormat)) return null;
 
             try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(bytes))) {

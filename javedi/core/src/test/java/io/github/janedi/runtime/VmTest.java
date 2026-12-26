@@ -305,6 +305,422 @@ class VmTest {
         assertTrue(vm.unsupportedOpcodes.isEmpty());
     }
 
+    @Test void procedureArgumentsUseIdsDefaultsAndBooleanReporters() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"call"},
+          "call":{"opcode":"procedures_call","next":"outside","mutation":{"proccode":"place %s %s %b","argumentids":"[\\"flag\\",\\"right\\",\\"left\\"]"},"inputs":{"right":[1,[4,"7"]],"flag":[2,"true"]}},
+          "true":{"opcode":"operator_not","inputs":{"OPERAND":[1,[4,"0"]]}},
+          "def":{"opcode":"procedures_definition","next":"x","inputs":{"custom_block":[1,"proto"]}},
+          "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"place %s %s %b","argumentids":"[\\"left\\",\\"right\\",\\"flag\\"]","argumentnames":"[\\"left value\\",\\"right value\\",\\"enabled\\"]","argumentdefaults":"[12,34,false]","warp":"false"}},
+          "x":{"opcode":"motion_setx","next":"y","inputs":{"X":[2,"left"]}},
+          "y":{"opcode":"motion_sety","next":"if","inputs":{"Y":[2,"right"]}},
+          "if":{"opcode":"control_if","inputs":{"CONDITION":[2,"flag"],"SUBSTACK":[2,"hide"]}},
+          "hide":{"opcode":"looks_hide"},
+          "left":{"opcode":"argument_reporter_string_number","fields":{"VALUE":["left value",null]}},
+          "right":{"opcode":"argument_reporter_string_number","fields":{"VALUE":["right value",null]}},
+          "flag":{"opcode":"argument_reporter_boolean","fields":{"VALUE":["enabled",null]}},
+          "outside":{"opcode":"looks_setsizeto","inputs":{"SIZE":[2,"left"]}}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(0);
+        assertEquals(12, sprite.x, 0.001);
+        assertEquals(7, sprite.y, 0.001);
+        assertFalse(sprite.visible);
+        assertEquals(0, sprite.size, 0.001);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void procedureArgumentsUseInputsWhenCallArgumentIdsAreStale() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"call"},
+          "call":{"opcode":"procedures_call","mutation":{"proccode":"place %s","argumentids":[]},"inputs":{"value-id":[1,[4,"37"]]}},
+          "def":{"opcode":"procedures_definition","next":"move","inputs":{"custom_block":[1,"proto"]}},
+          "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"place %s","argumentids":["value-id"],"argumentnames":["value"],"argumentdefaults":[12]}},
+          "move":{"opcode":"motion_setx","inputs":{"X":[2,"value"]}},
+          "value":{"opcode":"argument_reporter_string_number","fields":{"VALUE":["value",null]}}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertEquals(37, project.targets.get(0).x, 0.001);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void nestedProceduresIsolateEmptyScopesAndResumeAfterWait() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"call"},
+          "call":{"opcode":"procedures_call","next":"hide","mutation":{"proccode":"outer %s","argumentids":["a"]},"inputs":{"a":[1,[4,"9"]]}},
+          "hide":{"opcode":"looks_hide"},
+          "outerDef":{"opcode":"procedures_definition","next":"innerCall","inputs":{"custom_block":[1,"outerProto"]}},
+          "outerProto":{"opcode":"procedures_prototype","mutation":{"proccode":"outer %s","argumentids":["a"],"argumentnames":["value"],"argumentdefaults":[0]}},
+          "innerCall":{"opcode":"procedures_call","next":"setY","mutation":{"proccode":"inner","argumentids":[]}},
+          "setY":{"opcode":"motion_sety","inputs":{"Y":[2,"value"]}},
+          "innerDef":{"opcode":"procedures_definition","next":"wait","inputs":{"custom_block":[1,"innerProto"]}},
+          "innerProto":{"opcode":"procedures_prototype","mutation":{"proccode":"inner","argumentids":[],"argumentnames":[],"argumentdefaults":[]}},
+          "wait":{"opcode":"control_wait","next":"setX","inputs":{"DURATION":[1,[4,"1"]]}},
+          "setX":{"opcode":"motion_setx","inputs":{"X":[2,"value"]}},
+          "value":{"opcode":"argument_reporter_string_number","fields":{"VALUE":["value",null]}}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        var sprite = project.targets.get(0);
+        vm.greenFlag();
+        vm.step(0);
+        assertTrue(sprite.visible);
+        vm.step(.5f);
+        assertTrue(sprite.visible);
+        vm.step(.5f);
+        assertEquals(0, sprite.x, 0.001);
+        assertEquals(9, sprite.y, 0.001);
+        assertFalse(sprite.visible);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void warpProceduresRunFiniteLoopsWithinOneTickAndRestoreCallerMode() throws Exception {
+        for (boolean warp : new boolean[]{false, true}) {
+            Sb3Project project = Sb3Project.load(zip("""
+            {"targets":[{"blocks":{
+              "hat":{"opcode":"event_whenflagclicked","next":"call"},
+              "call":{"opcode":"procedures_call","next":"outside","mutation":{"proccode":"loop","warp":false}},
+              "def":{"opcode":"procedures_definition","next":"loop","inputs":{"custom_block":[1,"proto"]}},
+              "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"loop","warp":WARP}},
+              "loop":{"opcode":"control_repeat","inputs":{"TIMES":[1,[4,"3"]],"SUBSTACK":[2,"move"]}},
+              "move":{"opcode":"motion_changexby","inputs":{"DX":[1,[4,"1"]]}},
+              "outside":{"opcode":"control_repeat","next":"hide","inputs":{"TIMES":[1,[4,"2"]],"SUBSTACK":[2,"up"]}},
+              "up":{"opcode":"motion_changeyby","inputs":{"DY":[1,[4,"1"]]}},
+              "hide":{"opcode":"looks_hide"}
+            }}]}
+            """.replace("WARP", String.valueOf(warp))));
+            Vm vm = new Vm(project);
+            vm.greenFlag();
+            vm.step(0);
+            var sprite = project.targets.get(0);
+            assertEquals(warp ? 3 : 1, sprite.x, 0.001);
+            assertEquals(warp ? 1 : 0, sprite.y, 0.001);
+            assertTrue(sprite.visible);
+            for (int tick = 0; tick < 8; tick++) vm.step(0);
+            assertEquals(3, sprite.x, 0.001);
+            assertEquals(2, sprite.y, 0.001);
+            assertFalse(sprite.visible);
+            assertTrue(vm.unsupportedOpcodes.isEmpty());
+        }
+    }
+
+    @Test void recursiveProcedureYieldsAndRestoresEachCallArguments() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"call"},
+          "call":{"opcode":"procedures_call","mutation":{"proccode":"count %s","argumentids":["n"]},"inputs":{"n":[1,[4,"3"]]}},
+          "def":{"opcode":"procedures_definition","next":"if","inputs":{"custom_block":[1,"proto"]}},
+          "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"count %s","argumentids":["n"],"argumentnames":["number"],"argumentdefaults":[0]}},
+          "if":{"opcode":"control_if","inputs":{"CONDITION":[2,"positive"],"SUBSTACK":[2,"move"]}},
+          "positive":{"opcode":"operator_gt","inputs":{"OPERAND1":[2,"number"],"OPERAND2":[1,[4,"0"]]}},
+          "move":{"opcode":"motion_changexby","next":"recur","inputs":{"DX":[2,"number"]}},
+          "recur":{"opcode":"procedures_call","next":"up","mutation":{"proccode":"count %s","argumentids":["n"]},"inputs":{"n":[2,"less"]}},
+          "less":{"opcode":"operator_subtract","inputs":{"NUM1":[2,"number"],"NUM2":[1,[4,"1"]]}},
+          "up":{"opcode":"motion_changeyby","inputs":{"DY":[2,"number"]}},
+          "number":{"opcode":"argument_reporter_string_number","fields":{"VALUE":["number",null]}},
+          "otherHat":{"opcode":"event_whenflagclicked","next":"hide"},
+          "hide":{"opcode":"looks_hide"}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(0);
+        assertEquals(3, sprite.x, 0.001);
+        assertEquals(0, sprite.y, 0.001);
+        assertFalse(sprite.visible);
+        vm.step(0);
+        assertEquals(5, sprite.x, 0.001);
+        vm.step(0);
+        vm.step(0);
+        assertEquals(6, sprite.x, 0.001);
+        assertEquals(6, sprite.y, 0.001);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void repeatUntilRechecksAtTickBoundariesAndHandlesEmptyBody() throws Exception {
+        for (boolean empty : new boolean[]{false, true}) {
+            Sb3Project project = Sb3Project.load(zip("""
+            {"targets":[{"blocks":{
+              "hat":{"opcode":"event_whenflagclicked","next":"until"},
+              "until":{"opcode":"control_repeat_until","next":"hide","inputs":{"CONDITION":[2,"done"],"SUBSTACK":[2,"BODY"]}},
+              "move":{"opcode":"motion_changexby","inputs":{"DX":[1,[4,"1"]]}},
+              "done":{"opcode":"operator_gt","inputs":{"OPERAND1":[2,"x"],"OPERAND2":[1,[4,"2"]]}},
+              "x":{"opcode":"motion_xposition"},
+              "hide":{"opcode":"looks_hide"}
+            }}]}
+            """.replace("BODY", empty ? "missing" : "move")));
+            Vm vm = new Vm(project);
+            vm.greenFlag();
+            var sprite = project.targets.get(0);
+            for (int tick = 0; tick < 3; tick++) {
+                vm.step(0);
+                assertTrue(sprite.visible);
+                assertEquals(empty ? 0 : tick + 1, sprite.x, 0.001);
+            }
+            if (empty) sprite.x = 3;
+            vm.step(0);
+            assertFalse(sprite.visible);
+            assertTrue(vm.unsupportedOpcodes.isEmpty());
+        }
+    }
+
+    @Test void waitUntilRechecksAfterOtherScriptsAndImmediateTrueDoesNotYield() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"waitUntil"},
+          "waitUntil":{"opcode":"control_wait_until","next":"immediate","inputs":{"CONDITION":[2,"x"]}},
+          "immediate":{"opcode":"control_wait_until","next":"hide","inputs":{"CONDITION":[2,"x"]}},
+          "x":{"opcode":"motion_xposition"},
+          "hide":{"opcode":"looks_hide"},
+          "otherHat":{"opcode":"event_whenflagclicked","next":"wait"},
+          "wait":{"opcode":"control_wait","next":"move","inputs":{"DURATION":[1,[4,"0"]]}},
+          "move":{"opcode":"motion_setx","inputs":{"X":[1,[4,"1"]]}}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertTrue(project.targets.get(0).visible);
+        vm.step(0);
+        assertTrue(project.targets.get(0).visible);
+        vm.step(0);
+        assertFalse(project.targets.get(0).visible);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void globalProceduresUseDefinitionBlocksAndRestoreCallerBlocks() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"Library","blocks":{
+          "globalDef":{"opcode":"procedures_definition","next":"helperCall","inputs":{"custom_block":[1,"globalProto"]}},
+          "globalProto":{"opcode":"procedures_prototype","mutation":{"proccode":"global %s","isglobal":"true","argumentids":["arg"],"argumentnames":["amount"],"argumentdefaults":[5]}},
+          "helperCall":{"opcode":"procedures_call","next":"move","mutation":{"proccode":"helper"}},
+          "helperDef":{"opcode":"procedures_definition","next":"up","inputs":{"custom_block":[1,"helperProto"]}},
+          "helperProto":{"opcode":"procedures_prototype","mutation":{"proccode":"helper"}},
+          "up":{"opcode":"motion_sety","inputs":{"Y":[1,[4,"8"]]}},
+          "move":{"opcode":"motion_setx","inputs":{"X":[2,"value"]}},
+          "value":{"opcode":"argument_reporter_string_number","fields":{"VALUE":["amount",null]}},
+          "pickDef":{"opcode":"procedures_definition","next":"hide","inputs":{"custom_block":[1,"pickProto"]}},
+          "pickProto":{"opcode":"procedures_prototype","mutation":{"proccode":"pick","isglobal":true}},
+          "hide":{"opcode":"looks_hide"}
+        }},{"name":"Caller","blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"call"},
+          "call":{"opcode":"procedures_call","next":"size","mutation":{"proccode":"global %s","isglobal":"true","argumentids":["arg"]},"inputs":{"arg":[1,[4,"21"]]}},
+          "size":{"opcode":"looks_setsizeto","next":"pickCall","inputs":{"SIZE":[2,"value"]}},
+          "value":{"opcode":"math_number","fields":{"NUM":["42",null]}},
+          "pickCall":{"opcode":"procedures_call","next":"missingCall","mutation":{"proccode":"pick","isglobal":true}},
+          "pickDef":{"opcode":"procedures_definition","next":"turn","inputs":{"custom_block":[1,"pickProto"]}},
+          "pickProto":{"opcode":"procedures_prototype","mutation":{"proccode":"pick"}},
+          "turn":{"opcode":"motion_pointindirection","inputs":{"DIRECTION":[1,[4,"30"]]}},
+          "helperDef":{"opcode":"procedures_definition","next":"hide","inputs":{"custom_block":[1,"helperProto"]}},
+          "helperProto":{"opcode":"procedures_prototype","mutation":{"proccode":"helper"}},
+          "hide":{"opcode":"looks_hide"},
+          "missingCall":{"opcode":"procedures_call","mutation":{"proccode":"missing","isglobal":true}}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var owner = project.targets.get(0);
+        var caller = project.targets.get(1);
+        assertEquals(0, owner.x, 0.001);
+        assertEquals(0, owner.y, 0.001);
+        assertEquals(21, caller.x, 0.001);
+        assertEquals(8, caller.y, 0.001);
+        assertEquals(42, caller.size, 0.001);
+        // 全局 pick 按项目顺序先在 Library 找到定义；积木动作仍作用在调用线程的 Caller 上。
+        assertEquals(90, caller.direction, 0.001);
+        assertFalse(caller.visible);
+        assertTrue(owner.visible);
+        assertEquals(java.util.Set.of("procedures_call_missing_definition"), vm.unsupportedOpcodes);
+    }
+
+    @Test void procedureLookupUsesProjectOrderForGlobalCallsAndCurrentTargetForLocalCalls() throws Exception {
+        for (boolean globalCall : new boolean[]{false, true}) {
+            for (boolean callerFirst : new boolean[]{false, true}) {
+                for (boolean globalDefinition : new boolean[]{false, true}) {
+                    String library = """
+                    {"name":"Library","blocks":{
+                      "def":{"opcode":"procedures_definition","next":"move","inputs":{"custom_block":[1,"proto"]}},
+                      "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"pick %s","isglobal":GLOBAL_DEFINITION,"argumentids":["remote-id"],"argumentnames":["remote value"],"argumentdefaults":[3]}},
+                      "move":{"opcode":"motion_setx","inputs":{"X":[2,"value"]}},
+                      "value":{"opcode":"argument_reporter_string_number","fields":{"VALUE":["remote value",null]}}
+                    }}
+                    """.replace("GLOBAL_DEFINITION", String.valueOf(globalDefinition));
+                    String caller = """
+                    {"name":"Caller","blocks":{
+                      "hat":{"opcode":"event_whenflagclicked","next":"call"},
+                      "call":{"opcode":"procedures_call","mutation":{"proccode":"pick %s","isglobal":"%s"},"inputs":{"remote-id":[1,[4,"17"]],"local-id":[1,[4,"29"]]}},
+                      "def":{"opcode":"procedures_definition","next":"move","inputs":{"custom_block":[1,"proto"]}},
+                      "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"pick %s","argumentids":["local-id"],"argumentnames":["local value"],"argumentdefaults":[5]}},
+                      "move":{"opcode":"motion_setx","inputs":{"X":[2,"value"]}},
+                      "value":{"opcode":"argument_reporter_string_number","fields":{"VALUE":["local value",null]}}
+                    }}
+                    """.replace("\"isglobal\":\"%s\"", "\"isglobal\":\"" + globalCall + "\"");
+                    String targets = callerFirst ? caller + "," + library : library + "," + caller;
+                    Sb3Project project = Sb3Project.load(zip("{\"targets\":[" + targets + "]}"));
+                    Vm vm = new Vm(project);
+                    vm.greenFlag();
+                    vm.step(0);
+                    var callerTarget = project.targets.get(callerFirst ? 0 : 1);
+                    var libraryTarget = project.targets.get(callerFirst ? 1 : 0);
+                    String scenario = "globalCall=" + globalCall + ", callerFirst=" + callerFirst
+                        + ", globalDefinition=" + globalDefinition;
+                    assertEquals(globalCall && !callerFirst ? 17 : 29, callerTarget.x, 0.001, scenario);
+                    assertEquals(0, libraryTarget.x, 0.001, scenario);
+                    assertTrue(vm.unsupportedOpcodes.isEmpty(), scenario);
+                }
+            }
+        }
+    }
+
+    @Test void warpUntilCompletesInOneTickAndExplicitWaitStillYields() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"call"},
+          "call":{"opcode":"procedures_call","next":"hide","mutation":{"proccode":"until"}},
+          "def":{"opcode":"procedures_definition","next":"until","inputs":{"custom_block":[1,"proto"]}},
+          "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"until","warp":true}},
+          "until":{"opcode":"control_repeat_until","next":"wait","inputs":{"CONDITION":[2,"done"],"SUBSTACK":[2,"move"]}},
+          "move":{"opcode":"motion_changexby","inputs":{"DX":[1,[4,"1"]]}},
+          "done":{"opcode":"operator_gt","inputs":{"OPERAND1":[2,"x"],"OPERAND2":[1,[4,"2"]]}},
+          "x":{"opcode":"motion_xposition"},
+          "wait":{"opcode":"control_wait_until","inputs":{"CONDITION":[2,"key"]}},
+          "key":{"opcode":"sensing_keypressed","inputs":{"KEY_OPTION":[1,[10,"space"]]}},
+          "hide":{"opcode":"looks_hide"}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertEquals(3, project.targets.get(0).x, 0.001);
+        assertTrue(project.targets.get(0).visible);
+        vm.step(0);
+        assertTrue(project.targets.get(0).visible);
+        vm.keyDown("space");
+        vm.step(0);
+        assertFalse(project.targets.get(0).visible);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void unsupportedProcedureVariantsAreDiagnosedWithoutExecutingBody() throws Exception {
+        for (String mutation : new String[]{"\"async\":true", "\"isreporter\":true", "\"returntype\":\"string\""}) {
+            Sb3Project project = Sb3Project.load(zip("""
+            {"targets":[{"blocks":{
+              "hat":{"opcode":"event_whenflagclicked","next":"call"},
+              "call":{"opcode":"procedures_call","next":"reporter","mutation":{"proccode":"unsupported"}},
+              "def":{"opcode":"procedures_definition","next":"hide","inputs":{"custom_block":[1,"proto"]}},
+              "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"unsupported",MUTATION}},
+              "hide":{"opcode":"looks_hide"},
+              "reporter":{"opcode":"motion_setx","inputs":{"X":[2,"value"]}},
+              "value":{"opcode":"procedures_call_with_return","mutation":{"proccode":"unsupported"}}
+            }}]}
+            """.replace("MUTATION", mutation)));
+            Vm vm = new Vm(project);
+            vm.greenFlag();
+            vm.step(0);
+            assertTrue(project.targets.get(0).visible);
+            assertEquals(java.util.Set.of("procedures_call_unsupported_mutation", "procedures_call_with_return"),
+                vm.unsupportedOpcodes);
+        }
+    }
+
+    @Test void warpRecursionRetainsStackLimitAndOtherScriptsRun() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"call"},
+          "call":{"opcode":"procedures_call","mutation":{"proccode":"recursive"}},
+          "def":{"opcode":"procedures_definition","next":"call","inputs":{"custom_block":[1,"proto"]}},
+          "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"recursive","warp":"true"}},
+          "otherHat":{"opcode":"event_whenflagclicked","next":"hide"},
+          "hide":{"opcode":"looks_hide"}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertTrue(vm.unsupportedOpcodes.contains("runtime_stack_limit"));
+        assertFalse(project.targets.get(0).visible);
+    }
+
+    @Test void warpInfiniteLoopRetainsTimeBudgetAndResumesNextTick() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"call"},
+          "call":{"opcode":"procedures_call","mutation":{"proccode":"loop"}},
+          "def":{"opcode":"procedures_definition","next":"loop","inputs":{"custom_block":[1,"proto"]}},
+          "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"loop","warp":true}},
+          "loop":{"opcode":"control_forever","inputs":{"SUBSTACK":[2,"move"]}},
+          "move":{"opcode":"motion_changexby","inputs":{"DX":[1,[4,"1"]]}},
+          "otherHat":{"opcode":"event_whenflagclicked","next":"hide"},
+          "hide":{"opcode":"looks_hide"}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        float first = project.targets.get(0).x;
+        // 对齐 Gandi Sequencer.WARP_TIME（500ms）：warp 不再受旧 opcode 固定上限截断，
+        // 但仍会在时间上限处让出并在下一 tick 继续。
+        assertTrue(first > 1000);
+        assertFalse(project.targets.get(0).visible);
+        vm.step(0);
+        assertTrue(project.targets.get(0).x > first);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void warpCompletesWorkBeyondOldFixedBudgetWithinOneTick() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"call"},
+          "call":{"opcode":"procedures_call","mutation":{"proccode":"big"}},
+          "def":{"opcode":"procedures_definition","next":"loop","inputs":{"custom_block":[1,"proto"]}},
+          "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"big","warp":true}},
+          "loop":{"opcode":"control_repeat","inputs":{"TIMES":[1,[6,"150000"]],"SUBSTACK":[2,"move"]}},
+          "move":{"opcode":"motion_changexby","inputs":{"DX":[1,[4,"1"]]}},
+          "otherHat":{"opcode":"event_whenflagclicked","next":"hide"},
+          "hide":{"opcode":"looks_hide"}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        // 旧固定 200000 opcode 预算会在中途截断；时间预算内应完成全部 150000 次迭代。
+        assertEquals(150000, project.targets.get(0).x, 0.001);
+        assertFalse(project.targets.get(0).visible);
+        assertTrue(vm.unsupportedOpcodes.isEmpty(), vm.unsupportedOpcodes.toString());
+    }
+
+    @Test void warpProcedureCompletesLargeFiniteLoopWithinOneTick() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"blocks":{
+          "hat":{"opcode":"event_whenflagclicked","next":"call"},
+          "call":{"opcode":"procedures_call","mutation":{"proccode":"big"}},
+          "def":{"opcode":"procedures_definition","next":"loop","inputs":{"custom_block":[1,"proto"]}},
+          "proto":{"opcode":"procedures_prototype","mutation":{"proccode":"big","warp":true}},
+          "loop":{"opcode":"control_repeat","inputs":{"TIMES":[1,[6,"30000"]],"SUBSTACK":[2,"move"]}},
+          "move":{"opcode":"motion_changexby","inputs":{"DX":[1,[4,"1"]]}},
+          "otherHat":{"opcode":"event_whenflagclicked","next":"hide"},
+          "hide":{"opcode":"looks_hide"}
+        }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertEquals(30000, project.targets.get(0).x, 0.001);
+        assertFalse(project.targets.get(0).visible);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
     @Test void rejectsInvalidPackages() throws Exception {
         assertThrows(IOException.class, () -> Sb3Project.load(new byte[]{1,2,3}));
         assertThrows(IOException.class, () -> Sb3Project.load(zip("{")));
