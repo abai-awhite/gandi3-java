@@ -53,7 +53,6 @@ public final class Lwjgl3Launcher {
         }
 
         Options options = Options.parse(args);
-        if (!options.headless() && StartupHelper.startNewJvmIfRequired(args)) return;
         Sb3Project project = loadProject(options.project());
         try (ExtensionLoader loader = new ExtensionLoader()) {
             Vm vm = new Vm(project);

@@ -1,0 +1,10 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "example.gamemod.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "mixins": ["NudgeMixin"],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

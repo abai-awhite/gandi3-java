@@ -23,7 +23,7 @@ apply plugin: 'org.jetbrains.kotlin.jvm'
 import io.github.fourlastor.construo.Target
 
 sourceSets.main.resources.srcDirs += [ rootProject.file('assets').path ]
-application.mainClass = 'io.github.janedi.lwjgl3.Lwjgl3Launcher'
+application.mainClass = 'io.github.janedi.bootstrap.GameBootstrap'
 application.applicationName = appName
 eclipse.project.name = appName + '-lwjgl3'
 java.sourceCompatibility = 25
@@ -33,7 +33,16 @@ if (JavaVersion.current().isJava9Compatible()) {
 }
 kotlin.compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_25)
 
+repositories {
+  maven { url = 'https://maven.fabricmc.net/' }
+}
+
+tasks.withType(JavaCompile).configureEach {
+  options.compilerArgs += ['-proc:none']
+}
+
 dependencies {
+  implementation 'net.fabricmc:sponge-mixin:0.17.5+mixin.0.8.7'
   implementation "com.badlogicgames.gdx-controllers:gdx-controllers-desktop:$gdxControllersVersion"
   implementation "com.badlogicgames.gdx:gdx-backend-lwjgl3:$gdxVersion"
   implementation "com.badlogicgames.gdx:gdx-box2d-platform:$gdxVersion:natives-desktop"
@@ -100,7 +109,12 @@ jar {
 // the duplicatesStrategy matters starting in Gradle 7.0; this setting works.
   duplicatesStrategy = DuplicatesStrategy.EXCLUDE
   dependsOn configurations.runtimeClasspath
-  from { configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }
+  from({ configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }) {
+    exclude 'META-INF/services/org.spongepowered.asm.service.IMixinService'
+    exclude 'META-INF/services/org.spongepowered.asm.service.IMixinServiceBootstrap'
+    exclude 'META-INF/services/org.spongepowered.asm.service.IGlobalPropertyService'
+    exclude 'META-INF/services/javax.annotation.processing.Processor'
+  }
 // these "exclude" lines remove some unnecessary duplicate files in the output JAR.
   exclude('META-INF/INDEX.LIST', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA')
   dependencies {

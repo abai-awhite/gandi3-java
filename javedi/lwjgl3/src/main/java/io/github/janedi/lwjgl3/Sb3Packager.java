@@ -48,7 +48,7 @@ final class Sb3Packager {
             try (var input = new JarFile(launcher.toFile());
                  var jar = new JarOutputStream(Files.newOutputStream(temporary))) {
                 var manifest = input.getManifest();
-                if (manifest == null || !Lwjgl3Launcher.class.getName().equals(
+                if (manifest == null || !io.github.janedi.bootstrap.GameBootstrap.class.getName().equals(
                     manifest.getMainAttributes().getValue("Main-Class"))) {
                     throw new IOException("打包需要桌面可执行 JAR，请先运行 ./gradlew :lwjgl3:jar");
                 }

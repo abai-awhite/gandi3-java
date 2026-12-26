@@ -116,6 +116,52 @@ For Web editing, use `examples/java-blocks/editor-extension.js` as the Gandi cus
 
 Put any separate Java dependency JARs alongside the extension JAR in the directory passed to `--extensions`. The extension JAR should contain its own classes and resources and compile against the runtime API. Packing reports duplicate file paths between the runtime and extension JARs. Give resources unique paths to avoid collisions. `META-INF/services` declarations are merged and deduplicated. Packing validates provider registration before writing the game JAR and preserves an existing output file.
 
-The completed game includes these author extensions and can run using only its game JAR and Java 25. Player-installed `mods/` and Mixin integration remain a separate development task.
+The completed game includes these author extensions and can run using only its game JAR and Java 25.
+
+## Player-installed game Mods
+
+Games packed with this runtime load player Mod JARs from `mods/` beside the game JAR. Each Mod declares its ID and Mixin configuration paths in `javedi.mod.json`. Mods are discovered in filename order, then SpongePowered Mixin transforms game classes before the VM starts.
+
+```text
+my-game/
+  game.jar
+  mods/
+    example-nudge.jar
+```
+
+```bash
+java -jar game.jar
+java -jar game.jar --no-mods
+java -jar game.jar --mods /path/to/mods
+```
+
+The default directory is resolved relative to the game JAR even when starting from another working directory. `--no-mods` disables discovery for that launch. `--pack` packages the author's project and block extensions, then leaves player Mods to be installed next to the finished game. An existing game built with an earlier runtime needs to be repacked with this runtime to gain the Mod startup entry point.
+
+### Build and verify the example Mod
+
+Run these commands from `javedi/` with JDK 25 installed.
+
+```bash
+./gradlew :lwjgl3:jar
+bash examples/java-blocks/build.sh
+bash examples/game-mod/build.sh
+python3 examples/game-mod/verify.py
+```
+
+The Mod build writes `examples/game-mod/build/mods/example-nudge.jar`. On Windows, run the corresponding `build.ps1` scripts and use `python examples/game-mod/verify.py`. Both Mod build scripts accept an optional runtime JAR path as their first argument.
+
+The example injects into `Vm.step(float)` and increases each sprite's x coordinate by 1 after every simulation step. With the custom-block example, three frames produce `x=47` with Mods disabled and `x=50` with the Mod enabled. The variable `result` stays at `42`. The verification script checks both states, explicit directory selection, disabled Mods, startup from another directory, malformed Mod metadata/configuration, and the game JAR's unchanged SHA-256.
+
+A Mod JAR contains its classes, a uniquely named Mixin configuration, and metadata such as the following.
+
+```json
+{
+  "id": "example-nudge",
+  "version": "1.0.0",
+  "mixins": ["example-nudge.mixins.json"]
+}
+```
+
+Compile against the matching runtime JAR, use Java 25 compatibility, and disable annotation processing with `-proc:none` for runtime names with `remap=false`. The included source demonstrates `@Mixin`, `@Shadow`, and `@Inject` with a required target match. Game runtime classes, renderers, author block classes, and Mod-owned classes share the transforming game classloader. Java platform, libGDX, LWJGL, ASM, and Mixin classes use the launcher classloader. Mods targeting runtime internals must be updated when those internal methods change.
 
 The Java runtime is kept under this directory so the existing Gandi 3 web editor at the repository root remains intact.

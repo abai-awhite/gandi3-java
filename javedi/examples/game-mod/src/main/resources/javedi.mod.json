@@ -1,0 +1,5 @@
+{
+  "id": "example-nudge",
+  "version": "1.0.0",
+  "mixins": ["example-nudge.mixins.json"]
+}

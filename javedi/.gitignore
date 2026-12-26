@@ -5,6 +5,7 @@ gradle-app.setting
 /android/build/
 /core/build/
 /examples/java-blocks/build/
+/examples/game-mod/build/
 /mixin-probe/build/
 /lwjgl2/build/
 /lwjgl3/build/
