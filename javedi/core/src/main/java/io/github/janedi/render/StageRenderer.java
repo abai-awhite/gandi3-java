@@ -510,10 +510,12 @@ public final class StageRenderer implements Disposable {
             centerY += (float) state.y();
             float sizeScaleX = (float) state.scaleX();
             float sizeScaleY = (float) state.scaleY();
-            if (!Float.isFinite(sizeScaleX) || !Float.isFinite(sizeScaleY) || sizeScaleX == 0 || sizeScaleY == 0) {
+            // Gandi 语义：size 0（fencing 钳制前的非法值兜底）不可见；非有限值才回退默认。
+            if (!Float.isFinite(sizeScaleX) || !Float.isFinite(sizeScaleY)) {
                 sizeScaleX = 1;
                 sizeScaleY = 1;
             }
+            if (sizeScaleX == 0 || sizeScaleY == 0) return;
             scaleX = sizeScaleX;
             scaleY = sizeScaleY;
             if ("left-right".equals(target.rotationStyle)) {

@@ -226,6 +226,8 @@ public final class Sb3Project {
             for (Costume costume : target.costumes) {
                 if ("svg".equalsIgnoreCase(costume.dataFormat)) {
                     costume.resolveSvg(assets.get(costume.md5ext));
+                } else if ("png".equalsIgnoreCase(costume.dataFormat)) {
+                    costume.resolvePng(assets.get(costume.md5ext));
                 }
             }
         }
@@ -410,6 +412,11 @@ public final class Sb3Project {
                     hasViewBox = true;
                 }
             }
+            if (hasViewBox) {
+                // Gandi skin size：SVG 用逻辑尺寸（viewBox/宽高），供 setSize fencing 钳制。
+                skinWidth = viewBoxWidth;
+                skinHeight = viewBoxHeight;
+            }
         }
 
         /** 是否解析到了可用的 SVG viewBox / 内禀尺寸。 */
@@ -435,6 +442,25 @@ public final class Sb3Project {
         /** 旋转中心在 SVG viewBox 坐标系中的 y 值。 */
         public float logicalCenterY() {
             return hasViewBox() ? rotationCenterY - viewBoxY : rotationCenterY;
+        }
+
+        /** 造型原始尺寸（Gandi skin size）：SVG 用 viewBox 逻辑尺寸，PNG 用位图像素；未知为 0。 */
+        public float skinWidth;
+        public float skinHeight;
+
+        /** PNG IHDR 解析：字节 16..19 宽、20..23 高（大端）。 */
+        void resolvePng(byte[] bytes) {
+            if (bytes == null || bytes.length < 24) return;
+            if ((bytes[12] & 0xFF) != 'I' || (bytes[13] & 0xFF) != 'H'
+                || (bytes[14] & 0xFF) != 'D' || (bytes[15] & 0xFF) != 'R') return;
+            int width = ((bytes[16] & 0xFF) << 24) | ((bytes[17] & 0xFF) << 16)
+                | ((bytes[18] & 0xFF) << 8) | (bytes[19] & 0xFF);
+            int height = ((bytes[20] & 0xFF) << 24) | ((bytes[21] & 0xFF) << 16)
+                | ((bytes[22] & 0xFF) << 8) | (bytes[23] & 0xFF);
+            if (width > 0 && height > 0 && width <= 16384 && height <= 16384) {
+                skinWidth = width;
+                skinHeight = height;
+            }
         }
 
         /** 旋转中心在栅格图像（宽 rasterWidth 像素）中的像素 x 坐标。 */

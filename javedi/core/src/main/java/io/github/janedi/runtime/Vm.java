@@ -805,10 +805,7 @@ public final class Vm {
                 if (target.visible && !target.isStage) redrawRequested = true;
             }
             case "looks_hide" -> target.visible = false;
-            case "looks_setsizeto" -> {
-                target.size = (float) Math.max(0, num(input(thread, block, "SIZE")));
-                if (target.visible && !target.isStage) redrawRequested = true;
-            }
+            case "looks_setsizeto" -> setFencedSize(target, num(input(thread, block, "SIZE")));
             // 对齐 Gandi setStretch 系列：拉伸百分比乘进渲染 scale（x/y 各轴），舞台不可用。
             case "looks_setstretch" -> setStretch(target, num(input(thread, block, "X")), num(input(thread, block, "Y")), 0, 0);
             case "looks_changestretch" -> setStretch(target, target.stretchX, target.stretchY, num(input(thread, block, "X")), num(input(thread, block, "Y")));
@@ -816,10 +813,7 @@ public final class Vm {
             case "looks_changestretchx" -> setStretch(target, target.stretchX, target.stretchY, num(input(thread, block, "DX")), 0);
             case "looks_setstretchy" -> setStretch(target, target.stretchX, num(input(thread, block, "Y")), 0, 0);
             case "looks_changestretchy" -> setStretch(target, target.stretchX, target.stretchY, 0, num(input(thread, block, "DY")));
-            case "looks_changesizeby" -> {
-                target.size = (float) Math.max(0, target.size + num(input(thread, block, "CHANGE")));
-                if (target.visible && !target.isStage) redrawRequested = true;
-            }
+            case "looks_changesizeby" -> setFencedSize(target, target.size + num(input(thread, block, "CHANGE")));
             case "looks_nextcostume" -> {
                 if (!target.costumes.isEmpty()) {
                     target.currentCostume = Math.floorMod(target.currentCostume + 1, target.costumes.size());
@@ -1299,6 +1293,33 @@ public final class Vm {
             if (monitor.spriteName != null && !monitor.spriteName.isEmpty()
                 && !monitor.spriteName.equals(target.name)) continue;
             monitor.visible = visible;
+        }
+    }
+
+    /** 对齐 Gandi RenderedTarget.setSize 的 fencing 钳制：下限 5 像素比例、上限 1.5×舞台；无尺寸不钳。 */
+    private void setFencedSize(Sb3Project.Target target, double value) {
+        if (target.isStage || !Double.isFinite(value)) return;
+        Sb3Project.Costume costume = target.costumes.isEmpty() ? null
+            : target.costumes.get(Math.floorMod(target.currentCostume, target.costumes.size()));
+        double width = costume == null ? 0 : costume.skinWidth;
+        double height = costume == null ? 0 : costume.skinHeight;
+        double result;
+        if (width <= 0 && height <= 0) {
+            // Gandi noCostume 分支：没有造型尺寸可比，钳制不做。
+            result = value;
+        } else {
+            double w = width > 0 ? width : height;
+            double h = height > 0 ? height : width;
+            double minScale = Math.min(1, Math.max(5.0 / w, 5.0 / h));
+            double maxScale = Math.min(
+                1.5 * project.stageWidth / w,
+                1.5 * project.stageHeight / h);
+            if (maxScale < minScale) maxScale = minScale;
+            result = Math.max(minScale, Math.min(maxScale, value / 100.0)) * 100.0;
+        }
+        if (target.size != result) {
+            target.size = (float) result;
+            if (target.visible && !target.isStage) redrawRequested = true;
         }
     }
 

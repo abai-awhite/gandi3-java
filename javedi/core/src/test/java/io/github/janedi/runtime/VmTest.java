@@ -1565,6 +1565,53 @@ class VmTest {
         return reporter == null ? null : reporter.apply(context);
     }
 
+    @Test void setSizeFencingMatchesGandi() throws Exception {
+        // Gandi RenderedTarget.setSize：fencing 钳制 min=5px 比例、max=1.5×舞台比例；
+        // 猴子造型（nano-d）199.96×203.93 → min = min(1, 5/199.96) = 0.025 → 下限 2.5%。
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"isStage":true,"name":"Stage","blocks":{}},
+         {"name":"s","isStage":false,"visible":true,"size":100,
+          "costumes":[{"name":"nano","assetId":"c1","dataFormat":"svg"}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"neg"},
+            "neg":{"opcode":"looks_setsizeto","next":"w1","inputs":{"SIZE":[1,[4,"-25.34"]]}},
+            "w1":{"opcode":"control_wait","next":"big","inputs":{"DURATION":[1,[4,"0"]]}},
+            "big":{"opcode":"looks_setsizeto","next":"w2","inputs":{"SIZE":[1,[4,"99999"]]}},
+            "w2":{"opcode":"control_wait","next":"tiny","inputs":{"DURATION":[1,[4,"0"]]}},
+            "tiny":{"opcode":"looks_setsizeto","next":"w3","inputs":{"SIZE":[1,[4,"0.1"]]}},
+            "w3":{"opcode":"control_wait","next":"chk","inputs":{"DURATION":[1,[4,"0"]]}},
+            "chk":{"opcode":"looks_setsizeto","next":null,"inputs":{"SIZE":[1,[4,"225"]]}}
+          }}]}
+        """));
+        // 给造型注入 skin 尺寸（模拟 SVG viewBox 解析结果）。
+        Sb3Project.Costume costume = project.targets.get(1).costumes.get(0);
+        java.lang.reflect.Field w = Sb3Project.Costume.class.getDeclaredField("skinWidth");
+        java.lang.reflect.Field h = Sb3Project.Costume.class.getDeclaredField("skinHeight");
+        w.setAccessible(true);
+        h.setAccessible(true);
+        w.set(costume, 199.96f);
+        h.set(costume, 203.93f);
+
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(1);
+        // setsize(-25.34)：fencing 下限 = min(1, max(5/199.96, 5/203.93)) × 100 = 2.5005。
+        assertEquals(2.5005, sprite.size, 0.001, "负 size 钳到 5px 比例下限（Gandi fencing）");
+        vm.step(0);
+        // setsize(99999)：上限 = min(1.5×480/199.96, 1.5×360/203.93) × 100 = min(360.07, 264.78) = 264.78。
+        assertEquals(540.0 / 203.93 * 100, sprite.size, 0.01, "超大 size 钳到 1.5×舞台比例上限");
+        vm.step(0);
+        // setsize(0.1)：下限 2.5 → 钳回。
+        assertEquals(2.5005, sprite.size, 0.001, "过小 size 钳回下限");
+        vm.step(0);
+        assertEquals(225.0, sprite.size, 0.001, "正常范围不钳");
+        // 渲染 scale：size × stretch / 10000。
+        var state = io.github.janedi.render.StageRenderer.stateOf(sprite, 100.0, 100.0, 1.0);
+        assertEquals(2.25, state.scaleX(), 0.001, "225% 渲染倍数");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
     @Test void rejectsInvalidPackages() throws Exception {
         assertThrows(IOException.class, () -> Sb3Project.load(new byte[]{1,2,3}));
         assertThrows(IOException.class, () -> Sb3Project.load(zip("{")));
