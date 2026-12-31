@@ -1,5 +1,6 @@
 package io.github.janedi.runtime;
 
+import com.badlogic.gdx.utils.JsonValue;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
@@ -1416,6 +1417,152 @@ class VmTest {
         assertFalse(vm.unsupportedOpcodes.contains("example_move"), "JS 扩展块不再算 unsupported");
         assertFalse(vm.unsupportedOpcodes.contains("example_double"));
         assertFalse(vm.unsupportedOpcodes.contains("example_wait"));
+    }
+
+    @Test void gandiTilemapQueriesMatchGandiSemantics() throws Exception {
+        // 复刻秋夜水镇2 的瓦片地图结构：Stage.gandi.tilemap + 地图角色 + 主角查询。
+        // tags：自定义「水」；tileset：1 号实心、2 号带「水」标签、3 号名叫石板。
+        // 地图 4x4 格、tile 32；地图角色 (0,0) size=100 direction=90。
+        // DATA1（石板层 collide=true）：格(0,3)=瓦片1（实心）。
+        // DATA2（装饰层 collide=true）：格(0,3)=瓦片3（石板）、格(1,1)=瓦片2（水）。
+        String json = "{\"targets\": [{\"isStage\": true, \"name\": \"Stage\", \"blocks\": {}, \"gandi\": {\"tilemap\": {\"v\": 2, \"tags\": [{\"id\": \"tag-water\", \"name\": \"水\"}], \"tilesets\": [{\"id\": \"ts1\", \"name\": \"秋夜\", \"costumeId\": \"\", \"costumeName\": \"瓦片\", \"tileWidth\": 32, \"tileHeight\": 32, \"tiles\": {\"1\": {\"collide\": \"solid\"}, \"2\": {\"tags\": [\"tag-water\"]}, \"3\": {\"name\": \"石板\"}}}], \"maps\": [{\"id\": \"m1\", \"name\": \"水镇\", \"tileWidth\": 32, \"tileHeight\": 32, \"cols\": 4, \"rows\": 4, \"tilesets\": [\"ts1\"], \"layers\": [{\"id\": \"L1\", \"name\": \"石板\", \"kind\": \"tiles\", \"collide\": true, \"data\": \"DATA1\"}, {\"id\": \"L2\", \"name\": \"装饰\", \"kind\": \"tiles\", \"collide\": true, \"data\": \"DATA2\"}]}]}}}, {\"name\": \"地图\", \"isStage\": false, \"visible\": true, \"x\": 0, \"y\": 0, \"size\": 100, \"direction\": 90, \"costumes\": [{\"name\": \"c\", \"assetId\": \"c\", \"dataFormat\": \"svg\"}], \"blocks\": {}}, {\"name\": \"主角\", \"isStage\": false, \"visible\": true, \"x\": 0, \"y\": 0, \"size\": 100, \"costumes\": [{\"name\": \"c2\", \"assetId\": \"c2\", \"dataFormat\": \"svg\"}], \"blocks\": {\"hat\": {\"opcode\": \"event_whenflagclicked\", \"next\": \"c2\"}, \"c0\": {\"opcode\": \"gandiTilemap_cellAt\", \"inputs\": {\"X\": [1, [4, \"-15\"]], \"Y\": [1, [4, \"31\"]]}, \"fields\": {\"AXIS\": \"col\"}}, \"c1\": {\"opcode\": \"gandiTilemap_cellAt\", \"inputs\": {\"X\": [1, [4, \"-15\"]], \"Y\": [1, [4, \"31\"]]}, \"fields\": {\"AXIS\": \"row\"}}, \"c2\": {\"opcode\": \"data_setvariableto\", \"next\": \"c3\", \"inputs\": {\"VALUE\": [3, \"c0\"]}, \"fields\": {\"VARIABLE\": [\"r\", \"rid\"]}}, \"col\": {\"opcode\": \"sensing_timer\"}, \"c3\": {\"opcode\": \"data_setvariableto\", \"next\": null, \"inputs\": {\"VALUE\": [3, \"c1\"]}, \"fields\": {\"VARIABLE\": [\"r\", \"rid2\"]}}, \"tag\": {\"opcode\": \"gandiTilemap_isTagAt\", \"inputs\": {\"X\": [1, [4, \"-15\"]], \"Y\": [1, [4, \"31\"]], \"TAG\": [1, \"tagMenu\"]}}, \"tagMenu\": {\"opcode\": \"gandiTilemap_menu_tags\", \"fields\": {\"tags\": \"_solid_\"}}}, \"variables\": {\"rid\": [\"r\", \"\"], \"rid2\": [\"r\", \"\"]}}]}";
+        Sb3Project project = Sb3Project.load(zip(json));
+        replaceAssetData(project, "DATA1",
+            tileData(new int[][]{{0, 3, 1}}));
+        replaceAssetData(project, "DATA2",
+            tileData(new int[][]{{0, 3, 3}, {1, 1, 2}}));
+
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(2);
+        // 舞台 (-15, 31) → 地图坐标 (49, 33) → 格 (1, 1)。
+        assertEquals(1.0, ((Number) sprite.variables.get("rid").value).doubleValue(), 0.001, "cellAt col");
+        assertEquals(1.0, ((Number) sprite.variables.get("rid2").value).doubleValue(), 0.001, "cellAt row");
+        // 脚本里的 isTagAt(-15, 31, _solid_)：格(1,1) 石板层空 → false。
+        assertFalse((Boolean) evalReporter(vm, "主角", "gandiTilemap_isTagAt",
+            java.util.Map.of("X", -15.0, "Y", 31.0, "TAG", "_solid_")), "空格非实心");
+        assertTrue((Boolean) evalReporter(vm, "主角", "gandiTilemap_isTagAt",
+            java.util.Map.of("X", -59.0, "Y", -46.0, "TAG", "_solid_")), "石板格实心");
+        assertTrue((Boolean) evalReporter(vm, "主角", "gandiTilemap_isTagAt",
+            java.util.Map.of("X", -16.0, "Y", 16.0, "TAG", "水")), "自定义标签按位命中");
+        assertFalse((Boolean) evalReporter(vm, "主角", "gandiTilemap_isTagAt",
+            java.util.Map.of("X", -59.0, "Y", -46.0, "TAG", "危险")), "未命中标签为假");
+        // tileAt：有名报名字，无名报号，空格报空。
+        assertEquals("1", evalReporter(vm, "主角", "gandiTilemap_tileAt",
+            java.util.Map.of("LAYER", "石板", "COL", 0.0, "ROW", 3.0)));
+        assertEquals("石板", evalReporter(vm, "主角", "gandiTilemap_tileAt",
+            java.util.Map.of("LAYER", "装饰", "COL", 0.0, "ROW", 3.0)));
+        assertEquals("2", evalReporter(vm, "主角", "gandiTilemap_tileAt",
+            java.util.Map.of("LAYER", "装饰", "COL", 1.0, "ROW", 1.0)));
+        assertEquals("", evalReporter(vm, "主角", "gandiTilemap_tileAt",
+            java.util.Map.of("LAYER", "石板", "COL", 1.0, "ROW", 1.0)));
+        assertEquals(1.0, (Double) evalReporter(vm, "主角", "gandiTilemap_tileCount",
+            java.util.Map.of("LAYER", "石板", "TILE", "1")), 0.001, "tileCount");
+        // cellPoint：格 (1,1) 中心 → 地图 (48,48) → 舞台 (-16,16)。
+        assertEquals(-16.0, (Double) evalReporter(vm, "主角", "gandiTilemap_cellPoint",
+            java.util.Map.of("COL", 1.0, "ROW", 1.0, "XY", "x")), 0.001, "cellPoint x");
+        assertEquals(16.0, (Double) evalReporter(vm, "主角", "gandiTilemap_cellPoint",
+            java.util.Map.of("COL", 1.0, "ROW", 1.0, "XY", "y")), 0.001, "cellPoint y");
+        assertTrue(vm.unsupportedOpcodes.stream().noneMatch(op -> op.startsWith("gandiTilemap")),
+            "tilemap 积木不再 unsupported");
+    }
+
+    /** 构造 TM 格子数据（小端，与 Gandi codec 一致）：单 chunk，placements 展开成 RLE。 */
+    private static byte[] tileData(int[][] placements) {
+        int[][] sorted = placements.clone();
+        java.util.Arrays.sort(sorted, java.util.Comparator.comparingInt(p -> (p[0] & 31) + ((p[1] & 31) << 5)));
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        int index = 0;
+        int runs = sorted.length * 2 + 1;
+        out.write(0x54);
+        out.write(0x4D);
+        out.write(1);
+        writeLeInt(out, 1);
+        writeLeShort(out, 0);
+        writeLeShort(out, 0);
+        writeLeShort(out, runs);
+        for (int[] placement : sorted) {
+            int targetIndex = (placement[0] & 31) + ((placement[1] & 31) << 5);
+            if (targetIndex > index) {
+                writeLeShort(out, targetIndex - index);
+                writeLeInt(out, 0);
+            }
+            writeLeShort(out, 1);
+            writeLeInt(out, placement[2]);
+            index = targetIndex + 1;
+        }
+        if (index < 1024) {
+            writeLeShort(out, 1024 - index);
+            writeLeInt(out, 0);
+        }
+        return out.toByteArray();
+    }
+
+    private static void writeLeShort(java.io.ByteArrayOutputStream out, int value) {
+        out.write(value & 0xFF);
+        out.write((value >>> 8) & 0xFF);
+    }
+
+    private static void writeLeInt(java.io.ByteArrayOutputStream out, int value) {
+        out.write(value & 0xFF);
+        out.write((value >>> 8) & 0xFF);
+        out.write((value >>> 16) & 0xFF);
+        out.write((value >>> 24) & 0xFF);
+    }
+
+    private static void replaceAssetData(Sb3Project project, String marker, byte[] data) {
+        String base64 = java.util.Base64.getEncoder().encodeToString(data);
+        for (Sb3Project.Target target : project.targets) {
+            if (target.tilemap == null) continue;
+            for (Sb3Project.TileLayer layer : target.tilemap.layers) {
+                if ("DATA1".equals(layer.data) && marker.equals("DATA1")) {
+                    replaceLayerData(layer, base64);
+                } else if ("DATA2".equals(layer.data) && marker.equals("DATA2")) {
+                    replaceLayerData(layer, base64);
+                }
+            }
+        }
+    }
+
+    private static void replaceLayerData(Sb3Project.TileLayer layer, String base64) {
+        try {
+            java.lang.reflect.Field field = Sb3Project.TileLayer.class.getDeclaredField("data");
+            field.setAccessible(true);
+            field.set(layer, base64);
+            java.lang.reflect.Field cells = Sb3Project.TileLayer.class.getDeclaredField("cells");
+            cells.setAccessible(true);
+            cells.set(layer, null);
+        } catch (ReflectiveOperationException ignored) {
+        }
+    }
+
+    private static Object evalReporter(Vm vm, String spriteName, String opcode, java.util.Map<String, Object> inputs) {
+        Sb3Project.Target target = null;
+        for (Sb3Project.Target candidate : vm.project.targets) {
+            if (candidate.name.equals(spriteName)) target = candidate;
+        }
+        JsonValue block = new JsonValue(JsonValue.ValueType.object);
+        block.addChild("opcode", new JsonValue(opcode));
+        JsonValue blockInputs = new JsonValue(JsonValue.ValueType.object);
+        for (java.util.Map.Entry<String, Object> entry : inputs.entrySet()) {
+            JsonValue descriptor = new JsonValue(JsonValue.ValueType.array);
+            descriptor.addChild(new JsonValue(1));
+            if (entry.getValue() instanceof Number number) {
+                descriptor.addChild(new JsonValue(number.doubleValue()));
+            } else if (entry.getValue() instanceof Boolean flag) {
+                descriptor.addChild(new JsonValue(flag));
+            } else {
+                descriptor.addChild(new JsonValue(String.valueOf(entry.getValue())));
+            }
+            blockInputs.addChild(entry.getKey(), descriptor);
+        }
+        block.addChild("inputs", blockInputs);
+        block.addChild("fields", new JsonValue(JsonValue.ValueType.object));
+        BlockRegistry.Context context = new BlockRegistry.Context(vm.project, target, block,
+            name -> inputs.get(name) != null ? inputs.get(name) : "");
+        var reporter = vm.extensions.reporter(opcode);
+        return reporter == null ? null : reporter.apply(context);
     }
 
     @Test void rejectsInvalidPackages() throws Exception {

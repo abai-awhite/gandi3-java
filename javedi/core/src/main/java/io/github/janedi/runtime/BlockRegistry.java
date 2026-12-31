@@ -37,6 +37,10 @@ public final class BlockRegistry {
             return block.getString("opcode", "");
         }
 
+        public JsonValue block() {
+            return block;
+        }
+
         /** 跨让出的块级状态槽（JS 扩展的 util.stackFrame 由此持久化）。 */
         public Object state() {
             return state;

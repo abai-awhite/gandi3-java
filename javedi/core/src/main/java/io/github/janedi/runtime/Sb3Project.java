@@ -747,17 +747,21 @@ public final class Sb3Project {
         }
     }
 
-    /** Gandi 瓦片地图模型：只保留运行与渲染需要的当前地图、图块集槽和瓦片层。 */
-    public static final class Tilemap {
-        public final int cols;
-        public final int rows;
-        public final int tileWidth;
-        public final int tileHeight;
-        public final String orientation;
-        public final double rowPitch;
-        public final double[] origin;
-        public final Tileset[] slots;
-        public final List<TileLayer> layers;
+        /** Gandi 瓦片地图模型：只保留运行与渲染需要的当前地图、图块集槽和瓦片层。 */
+        public static final class Tilemap {
+            public final int cols;
+            public final int rows;
+            public final int tileWidth;
+            public final int tileHeight;
+            public final String orientation;
+            public final double rowPitch;
+            public final double[] origin;
+            public final Tileset[] slots;
+            public final List<TileLayer> layers;
+            /** 自定义标签名单（Gandi TilemapStore.tags）：[{id, name}]，位 = 名单次序 + 2。 */
+            public final List<String[]> tags;
+            /** 标签 id → 位号的缓存。 */
+            private Map<String, Integer> tagBits;
 
         static Tilemap parse(JsonValue root) {
             JsonValue map = currentMap(root);
@@ -776,6 +780,15 @@ public final class Sb3Project {
                     if (!value.isObject()) continue;
                     Tileset tileset = new Tileset(value);
                     if (!tileset.id.isEmpty()) byId.put(tileset.id, tileset);
+                }
+            }
+            List<String[]> tags = new ArrayList<>();
+            JsonValue tagValues = root.get("tags");
+            if (tagValues != null && tagValues.isArray()) {
+                for (JsonValue value : tagValues) {
+                    if (!value.isObject()) continue;
+                    tags.add(new String[]{value.getString("id", ""), value.getString("name", "")});
+                    if (tags.size() >= 30) break;
                 }
             }
             JsonValue slotValues = map.get("tilesets");
@@ -808,13 +821,14 @@ public final class Sb3Project {
                     double y = originValue.getDouble(1);
                     if (Double.isFinite(x) && Double.isFinite(y)) origin = new double[]{x, y};
                 }
-                return new Tilemap(cols, rows, tileWidth, tileHeight, orientation, pitch, origin, slots, layers);
+                return new Tilemap(cols, rows, tileWidth, tileHeight, orientation, pitch, origin, slots, layers, tags);
             }
             return null;
         }
 
         private Tilemap(int cols, int rows, int tileWidth, int tileHeight, String orientation,
-                        double rowPitch, double[] origin, Tileset[] slots, List<TileLayer> layers) {
+                        double rowPitch, double[] origin, Tileset[] slots, List<TileLayer> layers,
+                        List<String[]> tags) {
             this.cols = cols;
             this.rows = rows;
             this.tileWidth = tileWidth;
@@ -824,6 +838,54 @@ public final class Sb3Project {
             this.origin = origin;
             this.slots = slots;
             this.layers = layers;
+            this.tags = tags;
+        }
+
+        /** 标签名（内置 _solid_/_platform_ 或自定义名）→ 掩码位（Gandi TilemapStore.tagBit）。 */
+        public synchronized int tagBit(String key) {
+            if ("_solid_".equals(key)) return 0;
+            if ("_platform_".equals(key)) return 1;
+            if (tagBits == null) {
+                tagBits = new java.util.HashMap<>();
+                for (int i = 0; i < tags.size(); i++) {
+                    tagBits.put(tags.get(i)[0], i + 2);
+                    tagBits.put(tags.get(i)[1], i + 2);
+                }
+            }
+            Integer bit = tagBits.get(key);
+            return bit == null ? -1 : bit;
+        }
+
+        /** 一格的标签掩码：collide 层并集（Gandi TilemapManager.tagsAtCell）。 */
+        public int tagsAtCell(int col, int row) {
+            int flags = 0;
+            for (TileLayer layer : layers) {
+                if (!layer.collide) continue;
+                int cell = layer.get(col, row);
+                if (cell == 0) continue;
+                Tileset tileset = slots[(cell >>> 16) & 0x3F];
+                if (tileset != null) flags |= tileset.tagsOf(cell & 0xFFFF, tagBits());
+            }
+            return flags;
+        }
+
+        private synchronized Map<String, Integer> tagBits() {
+            if (tagBits == null) {
+                tagBits = new java.util.HashMap<>();
+                for (int i = 0; i < tags.size(); i++) {
+                    tagBits.put(tags.get(i)[0], i + 2);
+                    tagBits.put(tags.get(i)[1], i + 2);
+                }
+            }
+            return tagBits;
+        }
+
+        /** 按名字找瓦片层（Gandi _layer）。 */
+        public TileLayer layer(String name) {
+            for (TileLayer layer : layers) {
+                if (layer.name.equals(name)) return layer;
+            }
+            return null;
         }
 
         private static JsonValue currentMap(JsonValue root) {
@@ -853,6 +915,8 @@ public final class Sb3Project {
         public final int tileHeight;
         public final float margin;
         public final float spacing;
+        /** 逐块信息（Gandi Tileset.tiles）：瓦片号 → {name, collide, tags}。 */
+        public final Map<Integer, TileMeta> tiles = new LinkedHashMap<>();
 
         Tileset(JsonValue value) {
             id = value.getString("id", "");
@@ -862,6 +926,43 @@ public final class Sb3Project {
             tileHeight = Math.max(1, value.getInt("tileHeight", 16));
             margin = finiteNonNegative(value.getFloat("margin", 0));
             spacing = finiteNonNegative(value.getFloat("spacing", 0));
+            JsonValue tileValues = value.get("tiles");
+            if (tileValues != null && tileValues.isObject()) {
+                for (JsonValue tile : tileValues) {
+                    if (!tile.isObject() || !tile.name.matches("\\d+")) continue;
+                    int index = Integer.parseInt(tile.name);
+                    if (index <= 0 || index > 0xFFFF) continue;
+                    List<String> tags = new ArrayList<>();
+                    JsonValue tagValues = tile.get("tags");
+                    if (tagValues != null && tagValues.isArray()) {
+                        for (JsonValue tag : tagValues) {
+                            if (!tag.isNull()) tags.add(tag.asString());
+                        }
+                    }
+                    tiles.put(index, new TileMeta(tile.getString("name", ""),
+                        tile.getString("collide", ""), tags));
+                }
+            }
+        }
+
+        /** 瓦片名：有名报名字，没名报瓦片号（Gandi Tileset.nameOf）。 */
+        public String nameOf(int index) {
+            TileMeta meta = tiles.get(index);
+            return meta != null && !meta.name().isEmpty() ? meta.name() : String.valueOf(index);
+        }
+
+        /** 瓦片的标签位掩码：位 0 实心、位 1 平台、位 2+ 自定义标签（按名单次序）。 */
+        public int tagsOf(int index, Map<String, Integer> tagBits) {
+            TileMeta meta = tiles.get(index);
+            if (meta == null) return 0;
+            int bits = 0;
+            if ("solid".equals(meta.collide())) bits |= 1;
+            else if ("platform".equals(meta.collide())) bits |= 2;
+            for (String id : meta.tags()) {
+                Integer bit = tagBits.get(id);
+                if (bit != null) bits |= 1 << bit;
+            }
+            return bits;
         }
 
         private static float finiteNonNegative(float value) {
@@ -869,20 +970,77 @@ public final class Sb3Project {
         }
     }
 
+    /** 瓦片的元信息（Gandi Tileset.tiles 条目）。 */
+    public record TileMeta(String name, String collide, List<String> tags) { }
+
     public static final class TileLayer {
         public final String id;
         public final String name;
         public final boolean visible;
+        public final boolean collide;
         public final double opacity;
         public final String data;
+        /** data 解码缓存：键 = col << 32 | row，值 = 瓦片 cell（槽 << 16 | 瓦片号）。 */
+        private Map<Long, Integer> cells;
 
         TileLayer(JsonValue value) {
             id = value.getString("id", "");
             name = value.getString("name", "");
             visible = value.getBoolean("visible", true);
+            collide = value.getBoolean("collide", false);
             double alpha = value.getDouble("opacity", 1);
             opacity = Double.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
             data = value.getString("data", "");
+        }
+
+        /** 格子值（Gandi layer.data().get(col, row)）；空格是 0。解码一次缓存。 */
+        public synchronized int get(int col, int row) {
+            if (cells == null) {
+                cells = new java.util.HashMap<>();
+                decodeCells(data, cells);
+            }
+            Integer value = cells.get(((long) col << 32) | (row & 0xFFFFFFFFL));
+            return value == null ? 0 : value;
+        }
+
+        /** TilemapLayer data 解码（TM 魔数 + 32×32 chunk 的 RLE），与渲染层同一格式。 */
+        private static void decodeCells(String text, Map<Long, Integer> cells) {
+            if (text == null || text.isEmpty()) return;
+            byte[] bytes;
+            try {
+                bytes = java.util.Base64.getDecoder().decode(text);
+            } catch (IllegalArgumentException ignored) {
+                return;
+            }
+            if (bytes.length < 7 || bytes[0] != 0x54 || bytes[1] != 0x4D) return;
+            int chunkCount = (bytes[3] & 0xFF) | ((bytes[4] & 0xFF) << 8)
+                | ((bytes[5] & 0xFF) << 16) | ((bytes[6] & 0xFF) << 24);
+            if (chunkCount < 0 || chunkCount > 1_000_000) return;
+            final int CHUNK_CELLS = 32 * 32;
+            final int CHUNK_MASK = 31;
+            int at = 7;
+            for (int chunk = 0; chunk < chunkCount && at + 6 <= bytes.length; chunk++) {
+                int cx = (short) ((bytes[at] & 0xFF) | ((bytes[at + 1] & 0xFF) << 8));
+                int cy = (short) ((bytes[at + 2] & 0xFF) | ((bytes[at + 3] & 0xFF) << 8));
+                int runs = (bytes[at + 4] & 0xFF) | ((bytes[at + 5] & 0xFF) << 8);
+                at += 6;
+                int cell = 0;
+                for (int run = 0; run < runs && cell < CHUNK_CELLS && at + 6 <= bytes.length; run++) {
+                    int length = Math.min((bytes[at] & 0xFF) | ((bytes[at + 1] & 0xFF) << 8), CHUNK_CELLS - cell);
+                    int value = (bytes[at + 2] & 0xFF) | ((bytes[at + 3] & 0xFF) << 8)
+                        | ((bytes[at + 4] & 0xFF) << 16) | ((bytes[at + 5] & 0xFF) << 24);
+                    at += 6;
+                    if (value != 0) {
+                        for (int i = 0; i < length; i++) {
+                            int index = cell + i;
+                            int col = cx * 32 + (index & CHUNK_MASK);
+                            int row = cy * 32 + (index >>> 5);
+                            cells.put(((long) col << 32) | (row & 0xFFFFFFFFL), value);
+                        }
+                    }
+                    cell += length;
+                }
+            }
         }
     }
 

@@ -35,7 +35,7 @@ public final class Vm {
     final Set<String> keys = new HashSet<>();
     public final Set<String> unsupportedOpcodes = new LinkedHashSet<>();
     private final Random random = new Random();
-    private final BlockRegistry extensions = new BlockRegistry();
+    final BlockRegistry extensions = new BlockRegistry();
     private final PenExtension pen;
     private final ScratchGeometry geometry;
     private final CollisionShapes collisionShapes;
@@ -218,6 +218,7 @@ public final class Vm {
         new StringsExtension(extensions);
         new ComparisonsExtension(extensions);
         new CoreBlocksExtension(extensions, this);
+        new GandiTilemapExtension().register(extensions);
         if (!project.extensionSources.isEmpty()) {
             // 作品携带的 JS 扩展（extension.js）：GraalJS 直接执行，无需移植。
             JsExtensionRuntime jsRuntime = new JsExtensionRuntime(this, project.extensionSources);
