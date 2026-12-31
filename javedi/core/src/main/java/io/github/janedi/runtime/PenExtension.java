@@ -165,6 +165,27 @@ public final class PenExtension {
         states.remove(target);
     }
 
+    /** 对齐 Gandi makeClone：克隆继承本体的画笔状态（落笔、颜色、粗细等）。 */
+    public void copyState(Sb3Project.Target source, Sb3Project.Target clone) {
+        State state = states.get(source);
+        if (state != null) {
+            states.put(clone, copyOf(state));
+        }
+    }
+
+    private static State copyOf(State state) {
+        State copy = new State();
+        copy.down = state.down;
+        copy.hue = state.hue;
+        copy.saturation = state.saturation;
+        copy.brightness = state.brightness;
+        copy.transparency = state.transparency;
+        copy.shade = state.shade;
+        copy.size = state.size;
+        copy.rgb = state.rgb;
+        return copy;
+    }
+
     public boolean moved(Sb3Project.Target target, float oldX, float oldY) {        if (oldX == target.x && oldY == target.y) return false;
         State pen = states.get(target);
         if (pen != null && pen.down) {

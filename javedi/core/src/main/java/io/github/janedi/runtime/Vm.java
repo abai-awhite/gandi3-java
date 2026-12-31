@@ -547,6 +547,7 @@ public final class Vm {
         // 插到本体后面：同名查找优先命中本体，执行顺序也紧跟本体（Gandi setExecutablePosition）。
         project.targets.add(project.targets.indexOf(original) + 1, clone);
         cloneCount++;
+        pen.copyState(original, clone);
         startHats("control_start_as_clone", null, clone, false);
     }
 
@@ -1204,7 +1205,7 @@ public final class Vm {
         return recursive && !frame.warp;
     }
 
-    /** 对齐 Gandi motion.glide：按帧初时刻与当前步时钟插值，每步让出直到时长走完。 */
+    /** 对齐 Gandi motion.glide：终点在首次执行时缓存（stackFrame），按步时钟插值并每轮让出。 */
     private boolean glideTo(ThreadState thread, JsonValue block, Sb3Project.Target target,
                             double endX, double endY) {
         Frame frame = thread.stack.peek();
@@ -1216,6 +1217,9 @@ public final class Vm {
             state.put("startMs", stepStartMs);
             state.put("fromX", (double) target.x);
             state.put("fromY", (double) target.y);
+            // Gandi glide 首次执行缓存终点：滑行途中鼠标/目标移动不改变落点。
+            state.put("endX", endX);
+            state.put("endY", endY);
             double durationMs = Math.max(0, secs) * 1000.0;
             state.put("durationMs", durationMs);
             frame.scratch(frame.current, state);
@@ -1229,12 +1233,14 @@ public final class Vm {
             }
         }
         double durationMs = (double) state.get("durationMs");
+        double cachedEndX = state.containsKey("endX") ? (double) state.get("endX") : endX;
+        double cachedEndY = state.containsKey("endY") ? (double) state.get("endY") : endY;
         double elapsed = currentMs - (double) state.get("startMs");
         double frac = durationMs > 0 ? Math.min(1.0, Math.max(0.0, elapsed / durationMs)) : 1.0;
         double fromX = (double) state.get("fromX");
         double fromY = (double) state.get("fromY");
-        target.x = (float) (fromX + frac * (endX - fromX));
-        target.y = (float) (fromY + frac * (endY - fromY));
+        target.x = (float) (fromX + frac * (cachedEndX - fromX));
+        target.y = (float) (fromY + frac * (cachedEndY - fromY));
         if (!target.isStage && target.visible) redrawRequested = true;
         if (frac >= 1.0) {
             frame.scratch(frame.current, null);
@@ -1449,8 +1455,8 @@ public final class Vm {
                     case "year" -> (double) now.getYear();
                     case "month" -> (double) now.getMonthValue();
                     case "date" -> (double) now.getDayOfMonth();
-                    case "dayofweek" -> (double) now.getDayOfWeek().getValue() == 7
-                        ? 7 : now.getDayOfWeek().getValue() + 1;
+                    // Gandi getDay() || 7：周日为 7，周一到周六为 1..6（与 ISO DayOfWeek 一致）。
+                    case "dayofweek" -> (double) now.getDayOfWeek().getValue();
                     case "hour" -> (double) now.getHour();
                     case "minute" -> (double) now.getMinute();
                     case "second" -> (double) now.getSecond();

@@ -639,6 +639,7 @@ public final class Sb3Project {
             tilemap = original.tilemap;
             costumes.addAll(original.costumes);
             blocks.putAll(original.blocks);
+            sounds.addAll(original.sounds);
             initialX = original.x;
             initialY = original.y;
             initialDirection = original.direction;
@@ -650,6 +651,12 @@ public final class Sb3Project {
             initialCostume = original.currentCostume;
             initialLayerOrder = original.layerOrder;
             reset();
+            // 插值快照初始化为当前位置：避免克隆出现瞬间从 (0,0) 错误插值一帧。
+            prevX = x;
+            prevY = y;
+            prevDirection = direction;
+            prevSize = size;
+            prevCostume = currentCostume;
             for (Map.Entry<String, Variable> entry : original.variables.entrySet()) {
                 variables.put(entry.getKey(), entry.getValue().copy());
             }
