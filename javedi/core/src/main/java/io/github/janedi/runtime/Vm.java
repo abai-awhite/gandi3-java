@@ -23,6 +23,13 @@ public final class Vm {
     /** 对齐 Gandi Sequencer.WARP_TIME：warp 线程单次运行最多占用 500ms。 */
     private static final long WARP_TIME_NANOS = 500_000_000L;
     private static final int WARP_SAFETY_OPS = 20_000_000;
+    /** 对齐 Gandi Runtime.MAX_CLONES：克隆数量上限。 */
+    private static final int MAX_CLONES = 300;
+    /** 对齐 Gandi Scratch3DataBlocks.LIST_ITEM_LIMIT：非云列表条目上限。 */
+    private static final int LIST_ITEM_LIMIT = 200_000;
+    /** 对齐 Gandi Cast.toListIndex 的无效标记。 */
+    private static final int LIST_INVALID = -1;
+    private static final int LIST_ALL = -2;
     private final Sb3Project project;
     private final List<ThreadState> threads = new ArrayList<>();
     private final Set<String> keys = new HashSet<>();
@@ -51,6 +58,8 @@ public final class Vm {
     private double mousePressX;
     private double mousePressY;
     private boolean mouseDragged;
+    /** 当前存活克隆数，对齐 Gandi MAX_CLONES = 300。 */
+    private int cloneCount;
 
     private static final class Frame {
         String next;
@@ -147,6 +156,11 @@ public final class Vm {
 
     public boolean turboMode() {
         return turboMode;
+    }
+
+    /** Gandi RenderedTarget.setEffect 等视觉状态变化请求的重绘入口。 */
+    public void requestRedraw() {
+        redrawRequested = true;
     }
 
     public double currentStepSeconds() {
@@ -269,6 +283,13 @@ public final class Vm {
     }
 
     public void greenFlag() {
+        // 对齐 Gandi 绿旗语义：先删除所有克隆并停止其线程，再重置本体并启动绿旗帽。
+        List<Sb3Project.Target> clones = new ArrayList<>();
+        for (Sb3Project.Target target : project.targets) {
+            if (!target.isOriginal) clones.add(target);
+        }
+        for (Sb3Project.Target clone : clones) disposeClone(clone);
+        cloneCount = 0;
         threads.clear();
         keys.clear();
         mousePressTarget = null;
@@ -294,6 +315,43 @@ public final class Vm {
 
     public void broadcast(String message) {
         startHats("event_whenbroadcastreceived", message);
+    }
+
+    /** 停止目标全部线程并注销画笔与几何缓存；线程列表交由每轮 compactThreads 清理，
+     * 避免在 stepThread 执行期间修改线程列表（对齐 Gandi disposeTarget + stopForTarget）。 */
+    private void disposeClone(Sb3Project.Target clone) {
+        for (ThreadState thread : threads) {
+            if (thread.target == clone) thread.stopped = true;
+        }
+        project.targets.remove(clone);
+        pen.dispose(clone);
+        geometry.remove(clone);
+        collisionShapes.remove(clone);
+        cloneCount = Math.max(0, cloneCount - 1);
+    }
+
+    /** 对齐 Gandi _createClone：克隆本体并启动克隆帽；超过上限或目标是舞台时静默失败。 */
+    private void createClone(String option, Sb3Project.Target requester) {
+        Sb3Project.Target original = "_myself_".equals(option)
+            ? requester
+            : findOriginal(option);
+        if (original == null || original.isStage) return;
+        if (cloneCount >= MAX_CLONES) return;
+        Sb3Project.Target clone = new Sb3Project.Target(original);
+        // Gandi goBehindOther：克隆贴在本体正下方一层——克隆拿本体原层序，本体上移一层。
+        clone.layerOrder = original.layerOrder;
+        original.layerOrder++;
+        // 插到本体后面：同名查找优先命中本体，执行顺序也紧跟本体（Gandi setExecutablePosition）。
+        project.targets.add(project.targets.indexOf(original) + 1, clone);
+        cloneCount++;
+        startHats("control_start_as_clone", null, clone, false);
+    }
+
+    private Sb3Project.Target findOriginal(String name) {
+        for (Sb3Project.Target target : project.targets) {
+            if (target.isOriginal && !target.isStage && target.name.equals(name)) return target;
+        }
+        return null;
     }
 
     private void startHats(String opcode, String value) {
@@ -660,6 +718,52 @@ public final class Vm {
                     thread.stopped = true;
                 }
             }
+            case "control_create_clone_of" ->
+                createClone(String.valueOf(input(thread, block, "CLONE_OPTION")), target);
+            case "control_delete_this_clone" -> {
+                // Gandi deleteClone：本体不受影响；克隆注销自身并停止其全部线程。
+                if (!target.isOriginal) disposeClone(target);
+            }
+            case "data_addtolist" -> {
+                Sb3Project.ScratchList list = scratchList(thread, block);
+                if (list != null && list.value.size() < LIST_ITEM_LIMIT) {
+                    list.value.add(input(thread, block, "ITEM"));
+                }
+            }
+            case "data_deleteoflist" -> {
+                Sb3Project.ScratchList list = scratchList(thread, block);
+                if (list == null) break;
+                int index = toListIndex(input(thread, block, "INDEX"), list.value.size(), true);
+                if (index == LIST_ALL) {
+                    list.value.clear();
+                } else if (index != LIST_INVALID) {
+                    list.value.remove(index - 1);
+                }
+            }
+            case "data_deletealloflist" -> {
+                Sb3Project.ScratchList list = scratchList(thread, block);
+                if (list != null) list.value.clear();
+            }
+            case "data_insertatlist" -> {
+                Sb3Project.ScratchList list = scratchList(thread, block);
+                if (list == null) break;
+                int index = toListIndex(input(thread, block, "INDEX"), list.value.size() + 1, false);
+                if (index != LIST_INVALID && list.value.size() < LIST_ITEM_LIMIT) {
+                    list.value.add(index - 1, input(thread, block, "ITEM"));
+                }
+            }
+            case "data_replaceitemoflist" -> {
+                Sb3Project.ScratchList list = scratchList(thread, block);
+                if (list == null) break;
+                int index = toListIndex(input(thread, block, "INDEX"), list.value.size(), false);
+                if (index != LIST_INVALID) {
+                    list.value.set(index - 1, input(thread, block, "ITEM"));
+                }
+            }
+            case "data_showlist", "data_hidelist" -> {
+                // 监视器可见性由 MonitorLayer 管理；列表监视器尚未支持，先确认列表存在。
+                scratchList(thread, block);
+            }
             case "event_broadcast" -> broadcast(String.valueOf(input(thread, block, "BROADCAST_INPUT")));
             case "event_broadcastandwait" -> {
                 String message = String.valueOf(input(thread, block, "BROADCAST_INPUT"));
@@ -901,9 +1005,30 @@ public final class Vm {
                 Sb3Project.Variable variable = variable(thread.target, id, value.getString(1));
                 return variable == null ? 0 : variable.value;
             }
+            if (type == 13) {
+                String id = value.size > 2 ? value.getString(2) : "";
+                Sb3Project.ScratchList list = thread.target.lists.get(id);
+                if (list == null) {
+                    for (Sb3Project.Target candidate : project.targets) {
+                        if (candidate.isStage) {
+                            list = candidate.lists.get(id);
+                            if (list != null) break;
+                        }
+                    }
+                }
+                if (list == null) {
+                    unsupportedOpcodes.add("data_listcontents");
+                    return "";
+                }
+                return listContents(list);
+            }
             if (type < 4 || type > 11) {
-                unsupportedOpcodes.add(type == 13 ? "data_listcontents" : "input_primitive_" + type);
+                unsupportedOpcodes.add("input_primitive_" + type);
                 return "";
+            }
+            // scratch-vm 对数值类原语（4~8）做 Number() 转换，字符串原语（10）等保留文本。
+            if (type <= 8) {
+                return num(value.getString(1));
             }
             return Sb3Project.scalar(value.get(1));
         }
@@ -916,11 +1041,13 @@ public final class Vm {
         }
         String opcode = block.getString("opcode", "");
         return switch (opcode) {
-            case "math_number", "math_integer", "math_whole_number", "math_positive_number", "math_angle" -> field(block, "NUM", 0);
+            case "math_number", "math_integer", "math_whole_number", "math_positive_number", "math_angle" ->
+                num(field(block, "NUM", 0));
             case "text" -> field(block, "TEXT", 0);
             case "argument_reporter_string_number", "argument_reporter_boolean" ->
                 thread.stack.peek().parameters.getOrDefault(field(block, "VALUE", 0), 0);
             case "sensing_keyoptions" -> field(block, "KEY_OPTION", 0);
+            case "control_create_clone_of_menu" -> field(block, "CLONE_OPTION", 0);
             case "sensing_keypressed" -> {
                 String key = String.valueOf(nested(thread, block, "KEY_OPTION", depth)).toLowerCase(Locale.ROOT);
                 yield key.equals("any") ? !keys.isEmpty() : keys.contains(key);
@@ -931,6 +1058,35 @@ public final class Vm {
                 Sb3Project.Variable variable = variable(thread.target, field(block, "VARIABLE", 1), field(block, "VARIABLE", 0));
                 yield variable == null ? 0 : variable.value;
             }
+            case "data_lengthoflist" -> {
+                Sb3Project.ScratchList list = scratchList(thread, block);
+                yield list == null ? 0 : list.value.size();
+            }
+            case "data_itemoflist" -> {
+                Sb3Project.ScratchList list = scratchList(thread, block);
+                if (list == null) yield "";
+                int index = toListIndex(input(thread, block, "INDEX"), list.value.size(), false);
+                yield index == LIST_INVALID ? "" : list.value.get(index - 1);
+            }
+            case "data_itemnumoflist" -> {
+                Sb3Project.ScratchList list = scratchList(thread, block);
+                if (list == null) yield 0;
+                Object item = input(thread, block, "ITEM");
+                for (int i = 0; i < list.value.size(); i++) {
+                    if (compare(list.value.get(i), item) == 0) yield i + 1;
+                }
+                yield 0;
+            }
+            case "data_listcontainsitem" -> {
+                Sb3Project.ScratchList list = scratchList(thread, block);
+                if (list == null) yield false;
+                Object item = input(thread, block, "ITEM");
+                for (Object element : list.value) {
+                    if (compare(element, item) == 0) yield true;
+                }
+                yield false;
+            }
+            case "data_listcontents" -> listContents(scratchList(thread, block));
             case "motion_xposition" -> thread.target.x;
             case "motion_yposition" -> thread.target.y;
             case "motion_direction" -> thread.target.direction;
@@ -960,6 +1116,16 @@ public final class Vm {
             case "operator_subtract" -> num(nested(thread, block, "NUM1", depth)) - num(nested(thread, block, "NUM2", depth));
             case "operator_multiply" -> num(nested(thread, block, "NUM1", depth)) * num(nested(thread, block, "NUM2", depth));
             case "operator_divide" -> num(nested(thread, block, "NUM1", depth)) / num(nested(thread, block, "NUM2", depth));
+            case "operator_join" ->
+                text(nested(thread, block, "STRING1", depth)) + text(nested(thread, block, "STRING2", depth));
+            case "operator_letter_of" -> {
+                String text = text(nested(thread, block, "STRING", depth));
+                int letter = (int) Math.floor(num(nested(thread, block, "LETTER", depth)));
+                yield letter >= 1 && letter <= text.length() ? text.substring(letter - 1, letter) : "";
+            }
+            case "operator_length" -> text(nested(thread, block, "STRING", depth)).length();
+            case "operator_contains" -> text(nested(thread, block, "STRING1", depth)).toLowerCase(Locale.ROOT)
+                .contains(text(nested(thread, block, "STRING2", depth)).toLowerCase(Locale.ROOT));
             case "operator_mod" -> {
                 double dividend = num(nested(thread, block, "NUM1", depth));
                 double divisor = num(nested(thread, block, "NUM2", depth));
@@ -1014,8 +1180,69 @@ public final class Vm {
         return field != null && field.size > index && !field.get(index).isNull() ? field.get(index).asString() : "";
     }
 
-    private Sb3Project.Variable variable(Sb3Project.Target target, String id, String name) {
-        Sb3Project.Variable variable = target.variables.get(id);
+    /** 对齐 Gandi getListContents：全单字符无分隔连接，否则空格连接。 */
+    static String listContents(Sb3Project.ScratchList list) {
+        if (list == null) return "";
+        boolean allSingleLetters = true;
+        for (Object item : list.value) {
+            if (!(item instanceof String text) || text.length() != 1) {
+                allSingleLetters = false;
+                break;
+            }
+        }
+        StringBuilder builder = new StringBuilder();
+        for (Object item : list.value) {
+            if (builder.length() > 0) builder.append(allSingleLetters ? "" : " ");
+            builder.append(item);
+        }
+        return builder.toString();
+    }
+
+    /** 列表查找顺序与 variable() 一致：目标自有 → 舞台全局 → 目标内按名称。 */
+    private Sb3Project.ScratchList scratchList(ThreadState thread, JsonValue block) {
+        String id = field(block, "LIST", 1);
+        String name = field(block, "LIST", 0);
+        Sb3Project.Target target = thread.target;
+        Sb3Project.ScratchList list = target.lists.get(id);
+        if (list != null) return list;
+        for (Sb3Project.Target stage : project.targets) {
+            if (stage.isStage) {
+                list = stage.lists.get(id);
+                if (list != null) return list;
+            }
+        }
+        if (id.isEmpty()) {
+            for (Sb3Project.ScratchList candidate : target.lists.values()) {
+                if (candidate.name.equals(name)) return candidate;
+            }
+            for (Sb3Project.Target stage : project.targets) {
+                if (stage.isStage) {
+                    for (Sb3Project.ScratchList candidate : stage.lists.values()) {
+                        if (candidate.name.equals(name)) return candidate;
+                    }
+                }
+            }
+        }
+        unsupportedOpcodes.add("data_list_missing");
+        return null;
+    }
+
+    /** 对齐 Gandi Cast.toListIndex：支持 all/last/random/any 关键字与 1 起始下标。 */
+    private int toListIndex(Object index, int length, boolean acceptAll) {
+        if (!(index instanceof Number)) {
+            String text = String.valueOf(index);
+            if (text.equals("all")) return acceptAll ? LIST_ALL : LIST_INVALID;
+            if (text.equals("last")) return length > 0 ? length : LIST_INVALID;
+            if (text.equals("random") || text.equals("any")) {
+                return length > 0 ? 1 + random.nextInt(length) : LIST_INVALID;
+            }
+        }
+        int value = (int) Math.floor(num(index));
+        if (value < 1 || value > length) return LIST_INVALID;
+        return value;
+    }
+
+    private Sb3Project.Variable variable(Sb3Project.Target target, String id, String name) {        Sb3Project.Variable variable = target.variables.get(id);
         if (variable != null) {
             return variable;
         }
@@ -1055,6 +1282,18 @@ public final class Vm {
         }
     }
 
+    /** 对齐 Gandi Cast.toString：JS 风格数字转文本（123.0 → "123"），布尔转 true/false。 */
+    static String text(Object value) {
+        if (value instanceof Double number) {
+            if (number == Math.rint(number) && !Double.isInfinite(number) && Math.abs(number) < 1e15) {
+                return String.valueOf(number.longValue());
+            }
+            return String.valueOf(number);
+        }
+        if (value instanceof Boolean flag) return flag ? "true" : "false";
+        return String.valueOf(value);
+    }
+
     private static boolean bool(Object value) {
         if (value instanceof Boolean booleanValue) {
             return booleanValue;
@@ -1068,14 +1307,14 @@ public final class Vm {
 
     private static int compare(Object left, Object right) {
         try {
-            String leftText = String.valueOf(left).trim();
-            String rightText = String.valueOf(right).trim();
+            String leftText = text(left).trim();
+            String rightText = text(right).trim();
             if (!leftText.isEmpty() && !rightText.isEmpty()) {
                 return Double.compare(Double.parseDouble(leftText), Double.parseDouble(rightText));
             }
         } catch (NumberFormatException ignored) {
         }
-        return String.valueOf(left).compareToIgnoreCase(String.valueOf(right));
+        return String.CASE_INSENSITIVE_ORDER.compare(text(left), text(right));
     }
 
     private static float direction(double value) {

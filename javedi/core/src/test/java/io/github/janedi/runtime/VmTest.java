@@ -811,6 +811,180 @@ class VmTest {
         assertTrue(vm.unsupportedOpcodes.isEmpty());
     }
 
+    @Test void clonesInheritStateOwnVariablesAndStartCloneHats() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,"x":10,"y":20,"layerOrder":2,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "variables":{"vid":["v",1]},
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"setv"},
+            "setv":{"opcode":"data_setvariableto","next":"clone",
+                    "inputs":{"VALUE":[1,[4,"2"]]},"fields":{"VARIABLE":["v","vid"]}},
+            "clone":{"opcode":"control_create_clone_of","next":"setv3",
+                     "inputs":{"CLONE_OPTION":[1,"menu"]}},
+            "menu":{"opcode":"control_create_clone_of_menu","fields":{"CLONE_OPTION":["_myself_",null]}},
+            "setv3":{"opcode":"data_setvariableto","next":null,
+                     "inputs":{"VALUE":[1,[4,"3"]]},"fields":{"VARIABLE":["v","vid"]}},
+            "cloneHat":{"opcode":"control_start_as_clone","next":"moveByV"},
+            "moveByV":{"opcode":"motion_changexby","inputs":{"DX":[2,"vrep"]}},
+            "vrep":{"opcode":"data_variable","fields":{"VARIABLE":["v","vid"]}}
+          }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(0);
+        assertEquals(2, project.targets.size(), "应创建一个克隆");
+        var clone = project.targets.get(1);
+        assertTrue(!clone.isOriginal);
+        assertTrue(clone.visible && clone.y == 20, "克隆继承本体状态（克隆帽已把 x 移到 12）");
+        assertEquals(3, ((Number) sprite.variables.get("vid").value).doubleValue(), 0.001);
+        assertEquals(2, ((Number) clone.variables.get("vid").value).doubleValue(), 0.001,
+            "克隆的局部变量是创建时刻的独立副本");
+        assertEquals(12, clone.x, 0.001, "克隆帽脚本用克隆自己的变量移动");
+        assertEquals(10, sprite.x, 0.001, "本体不受克隆帽影响");
+        assertEquals(2, clone.layerOrder, "克隆贴在本体原层序");
+        assertEquals(3, sprite.layerOrder, "本体上移一层");
+        vm.greenFlag();
+        assertEquals(1, project.targets.size(), "绿旗应清除全部克隆");
+        assertEquals(10, project.targets.get(0).x, 0.001);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void deleteCloneStopsItsThreadsAndStageIgnoresCloneLimit() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,"x":0,"y":0,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"spawn"},
+            "spawn":{"opcode":"control_create_clone_of","next":"deleteSelf",
+                     "inputs":{"CLONE_OPTION":[1,"menu"]}},
+            "menu":{"opcode":"control_create_clone_of_menu","fields":{"CLONE_OPTION":["_myself_",null]}},
+            "deleteSelf":{"opcode":"control_delete_this_clone"},
+            "cloneHat":{"opcode":"control_start_as_clone","next":"grow"},
+            "grow":{"opcode":"motion_changexby","next":"gone","inputs":{"DX":[1,[4,"5"]]}},
+            "gone":{"opcode":"control_delete_this_clone"}
+          }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertEquals(1, project.targets.size(), "克隆已自删");
+        assertEquals(0, project.targets.get(0).x, 0.001, "本体执行删除克隆积木无效");
+        // 克隆帽移动请求重绘后本步收束，克隆线程与自删在下一逻辑步完成。
+        vm.step(0);
+        assertEquals(1, project.targets.size());
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void cloneCreationStopsAtGandiLimit() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":false,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"loop"},
+            "loop":{"opcode":"control_repeat","next":null,
+                    "inputs":{"TIMES":[1,[6,"310"]],"SUBSTACK":[2,"spawn"]}},
+            "spawn":{"opcode":"control_create_clone_of","inputs":{"CLONE_OPTION":[1,"menu"]}},
+            "menu":{"opcode":"control_create_clone_of_menu","fields":{"CLONE_OPTION":["_myself_",null]}}
+          }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertEquals(301, project.targets.size(), "对齐 Gandi MAX_CLONES=300：本体 + 300 克隆");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void listBlocksFollowGandiSemantics() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "lists":{"lid":["l",["a","b"]]},
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"step1"},
+            "step1":{"opcode":"data_addtolist","next":"step2",
+                     "inputs":{"ITEM":[1,[10,"c"]]},"fields":{"LIST":["l","lid"]}},
+            "step2":{"opcode":"data_insertatlist","next":"step3",
+                     "inputs":{"INDEX":[1,[4,"1"]],"ITEM":[1,[10,"z"]]},"fields":{"LIST":["l","lid"]}},
+            "step3":{"opcode":"data_replaceitemoflist","next":"step4",
+                     "inputs":{"INDEX":[1,[4,"3"]],"ITEM":[1,[10,"B"]]},"fields":{"LIST":["l","lid"]}},
+            "step4":{"opcode":"data_deleteoflist","next":"step5",
+                     "inputs":{"INDEX":[1,[10,"all"]]},"fields":{"LIST":["l","lid"]}},
+            "step5":{"opcode":"data_addtolist","next":"step6",
+                     "inputs":{"ITEM":[1,[4,"123"]]},"fields":{"LIST":["l","lid"]}},
+            "step6":{"opcode":"data_addtolist","next":"step7",
+                     "inputs":{"ITEM":[1,[10,"123"]]},"fields":{"LIST":["l","lid"]}},
+            "step7":{"opcode":"data_setvariableto","next":null,
+                     "inputs":{"VALUE":[2,"report"]},"fields":{"VARIABLE":["r","rid"]}},
+            "item":{"opcode":"data_itemoflist","inputs":{"INDEX":[1,[4,"1"]]},"fields":{"LIST":["l","lid"]}},
+            "num":{"opcode":"data_itemnumoflist","inputs":{"ITEM":[1,[4,"123"]]},"fields":{"LIST":["l","lid"]}},
+            "contains":{"opcode":"data_listcontainsitem","inputs":{"ITEM":[1,[10,"x"]]},"fields":{"LIST":["l","lid"]}},
+            "len":{"opcode":"data_lengthoflist","fields":{"LIST":["l","lid"]}},
+            "report":{"opcode":"operator_join","inputs":{"STRING1":[2,"item"],"STRING2":[2,"num"]}}
+          },
+          "variables":{"rid":["r",""]}
+        }]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(0);
+        var list = sprite.lists.get("lid");
+        // 步骤 1-3 后 [z, a, B, c]，步骤 4 清空，步骤 5-6 加入数字 123 与字符串 "123"。
+        assertEquals(2, list.value.size());
+        assertEquals(123, ((Number) list.value.get(0)).doubleValue(), 0.001);
+        assertEquals("123", list.value.get(1));
+        // r = join(第 1 项, 第几项 123) = join(123, 1) = "1231"；Scratch 比较认为 123 与 "123" 相等。
+        assertEquals("1231", sprite.variables.get("rid").value);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void listContentsJoinsLikeGandi() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "lists":{"lid":["l",["h","e","l","l","o"]],"lid2":["l2",["hello","world"]]},
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"join"},
+            "join":{"opcode":"data_setvariableto","next":null,
+                    "inputs":{"VALUE":[2,"single"]},"fields":{"VARIABLE":["r","rid"]}},
+            "single":{"opcode":"data_listcontents","fields":{"LIST":["l","lid"]}},
+            "other":{"opcode":"data_listcontents","fields":{"LIST":["l2","lid2"]}}
+          },
+          "variables":{"rid":["r",""]}
+        }]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(0);
+        assertEquals("hello", sprite.variables.get("rid").value, "全单字符列表无分隔连接");
+        var lists = sprite.lists;
+        assertEquals("hello world", Vm.listContents(lists.get("lid2")), "普通列表空格连接");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void graphicEffectsToggleShaderPipeline() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "blocks":{"dummy":{"opcode":"looks_hide"}}}]}
+        """));
+        var target = project.targets.get(0);
+        assertFalse(io.github.janedi.render.StageRenderer.hasGraphicEffects(target), "无特效走默认管线");
+        target.whirl = 50;
+        assertTrue(io.github.janedi.render.StageRenderer.hasGraphicEffects(target));
+        target.whirl = 0;
+        target.brightness = -60;
+        assertTrue(io.github.janedi.render.StageRenderer.hasGraphicEffects(target));
+        target.brightness = 0;
+        assertFalse(io.github.janedi.render.StageRenderer.hasGraphicEffects(target));
+        target.ghost = 50;
+        assertFalse(io.github.janedi.render.StageRenderer.hasGraphicEffects(target),
+            "ghost 单独走顶点色 alpha，不触发 shader 切换");
+    }
+
     @Test void rejectsInvalidPackages() throws Exception {
         assertThrows(IOException.class, () -> Sb3Project.load(new byte[]{1,2,3}));
         assertThrows(IOException.class, () -> Sb3Project.load(zip("{")));

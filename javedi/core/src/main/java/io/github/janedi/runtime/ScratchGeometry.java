@@ -79,6 +79,11 @@ final class ScratchGeometry {
             || mask.top > height / 2.0 || mask.bottom < -height / 2.0;
     }
 
+    /** 克隆删除时注销该目标的掩膜缓存。 */
+    public void remove(Sb3Project.Target target) {
+        masks.remove(target);
+    }
+
     private Mask mask(Sb3Project.Target target) {
         Mask mask = masks.get(target);
         if (mask == null) {

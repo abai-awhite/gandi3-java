@@ -429,11 +429,41 @@ public final class Sb3Project {
             this.value = value;
             initial = value;
         }
+
+        /** 对齐 Gandi duplicateVariable：列表浅拷贝元素，标量直接共享不可变值。 */
+        Variable copy() {
+            Object copied = value instanceof List<?> list ? new ArrayList<>(list) : value;
+            return new Variable(name, copied);
+        }
+    }
+
+    /** Scratch/Gandi 列表：元素一律按字符串存储，对齐 scratch3_data 的 Cast.toString。 */
+    public static final class ScratchList {
+        public final String name;
+        public final ArrayList<Object> value;
+        private final ArrayList<Object> initial;
+
+        ScratchList(String name, ArrayList<Object> value) {
+            this.name = name;
+            this.value = value;
+            initial = new ArrayList<>(value);
+        }
+
+        void reset() {
+            value.clear();
+            value.addAll(initial);
+        }
+
+        ScratchList copy() {
+            return new ScratchList(name, new ArrayList<>(value));
+        }
     }
 
     public static final class Target {
         public final String name;
         public final boolean isStage;
+        /** 对齐 Gandi isOriginal：绿旗时删除克隆、删除克隆积木只对克隆生效。 */
+        public boolean isOriginal = true;
         public float x;
         public float y;
         public float direction;
@@ -457,6 +487,7 @@ public final class Sb3Project {
         public final Tilemap tilemap;
         public final List<Costume> costumes = new ArrayList<>();
         public final Map<String, Variable> variables = new LinkedHashMap<>();
+        public final Map<String, ScratchList> lists = new LinkedHashMap<>();
         public final Map<String, JsonValue> blocks = new LinkedHashMap<>();
         private final float initialX;
         private final float initialY;
@@ -503,6 +534,18 @@ public final class Sb3Project {
                     }
                 }
             }
+            JsonValue listValues = target.get("lists");
+            if (listValues != null) {
+                for (JsonValue list : listValues) {
+                    if (list.size >= 2 && list.get(1).isArray()) {
+                        ArrayList<Object> items = new ArrayList<>();
+                        for (JsonValue item : list.get(1)) {
+                            items.add(scalar(item));
+                        }
+                        lists.put(list.name, new ScratchList(list.getString(0), items));
+                    }
+                }
+            }
             JsonValue blockValues = target.get("blocks");
             if (blockValues != null) {
                 for (JsonValue block : blockValues) {
@@ -512,6 +555,37 @@ public final class Sb3Project {
                 }
             }
             reset();
+        }
+
+        /**
+         * 对齐 Gandi RenderedTarget.makeClone：造型、脚本、瓦片地图模型与本体共享，
+         * 可变状态逐项复制，局部变量每个克隆独立副本（列表浅拷贝元素）。
+         */
+        Target(Target original) {
+            name = original.name;
+            isStage = original.isStage;
+            engineStore = original.engineStore;
+            tilemap = original.tilemap;
+            costumes.addAll(original.costumes);
+            blocks.putAll(original.blocks);
+            initialX = original.x;
+            initialY = original.y;
+            initialDirection = original.direction;
+            initialSize = original.size;
+            initialVisible = original.visible;
+            initialRotationStyle = original.rotationStyle;
+            initialDraggable = original.draggable;
+            initialVolume = original.volume;
+            initialCostume = original.currentCostume;
+            initialLayerOrder = original.layerOrder;
+            reset();
+            for (Map.Entry<String, Variable> entry : original.variables.entrySet()) {
+                variables.put(entry.getKey(), entry.getValue().copy());
+            }
+            for (Map.Entry<String, ScratchList> entry : original.lists.entrySet()) {
+                lists.put(entry.getKey(), entry.getValue().copy());
+            }
+            isOriginal = false;
         }
 
         void reset() {
@@ -534,6 +608,9 @@ public final class Sb3Project {
             layerOrder = initialLayerOrder;
             for (Variable variable : variables.values()) {
                 variable.value = variable.initial;
+            }
+            for (ScratchList list : lists.values()) {
+                list.reset();
             }
         }
     }

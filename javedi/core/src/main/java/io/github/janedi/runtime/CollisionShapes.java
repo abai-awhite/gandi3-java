@@ -111,6 +111,11 @@ final class CollisionShapes {
         return shapes;
     }
 
+    /** 克隆删除时注销该目标的碰撞形状缓存。 */
+    public void remove(Sb3Project.Target target) {
+        cache.remove(target);
+    }
+
     private static List<Shape> parse(JsonValue store, Sb3Project.Costume costume) {
         String folder = costume.folder;
         String objectId = objectIdOf(store.get("marks"), folder);

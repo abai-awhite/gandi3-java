@@ -47,6 +47,8 @@ public final class StageRenderer implements Disposable {
     private long monitorRevision = -1;
     private int[] monitorArgb;
     private byte[] monitorRgba;
+    /** 组合图形特效着色器；null 表示尚未创建（无 GL 上下文时不加载）。 */
+    private com.badlogic.gdx.graphics.glutils.ShaderProgram effectsShader;
 
     public StageRenderer(Sb3Project project) {
         this(project, null);
@@ -308,10 +310,132 @@ public final class StageRenderer implements Disposable {
                 target.name, texture.getWidth(), texture.getHeight(), centerX, centerY, originX, originY,
                 width, height, scaleX, viewport.getWorldHeight(), centerX - originX, centerY - originY, rotation);
         }
+        // 对齐 Gandi RenderWebGL：graphic effects 由 GPU 着色器逐特效施加，
+        // 无特效时保持默认管线（ghost 走顶点色 alpha），避免切换 shader 的开销。
+        boolean hasEffects = hasGraphicEffects(target);
+        if (hasEffects) {
+            if (effectsShader == null) effectsShader = createEffectsShader();
+            if (effectsShader != null) {
+                if (batch.getShader() != effectsShader) batch.setShader(effectsShader);
+                effectsShader.setUniformf("u_size", width, height);
+                effectsShader.setUniformf("u_mosaic", (float) safeEffect(target.mosaic));
+                effectsShader.setUniformf("u_pixelate", (float) safeEffect(target.pixelate));
+                effectsShader.setUniformf("u_whirl", (float) safeEffect(target.whirl));
+                effectsShader.setUniformf("u_fisheye", (float) safeEffect(target.fisheye));
+                effectsShader.setUniformf("u_color", (float) safeEffect(target.color));
+                effectsShader.setUniformf("u_brightness", (float) safeEffect(target.brightness));
+                effectsShader.setUniformf("u_ghost", (float) ghost);
+                batch.setColor(1f, 1f, 1f, 1f);
+                batch.draw(texture, centerX - originX, centerY - originY, originX, originY,
+                    width, height, scaleX, scaleY, rotation, 0, 0, texture.getWidth(), texture.getHeight(), false, false);
+                batch.setShader(null);
+                batch.setColor(1f, 1f, 1f, 1f);
+                return;
+            }
+        }
         batch.setColor(1f, 1f, 1f, (float) (1 - ghost / 100.0));
         batch.draw(texture, centerX - originX, centerY - originY, originX, originY,
             width, height, scaleX, scaleY, rotation, 0, 0, texture.getWidth(), texture.getHeight(), false, false);
         batch.setColor(1f, 1f, 1f, 1f);
+    }
+
+    /** 任一需着色器的特效非零即返回 true（ghost 单独走顶点色，不参与判断）。 */
+    public static boolean hasGraphicEffects(Target target) {
+        return nonZero(target.mosaic) || nonZero(target.pixelate) || nonZero(target.whirl)
+            || nonZero(target.fisheye) || nonZero(target.color) || nonZero(target.brightness);
+    }
+
+    private static boolean nonZero(double value) {
+        return Double.isFinite(value) && value != 0;
+    }
+
+    private static double safeEffect(double value) {
+        return Double.isFinite(value) ? value : 0;
+    }
+
+    /** 对齐 Gandi RenderWebGL 特效组合的 GLSL：mosaic→pixelate→whirl→fisheye→采样→亮度→色调→ghost。 */
+    private com.badlogic.gdx.graphics.glutils.ShaderProgram createEffectsShader() {
+        String vertex = """
+            attribute vec4 a_position;
+            attribute vec4 a_color;
+            attribute vec2 a_texCoord0;
+            uniform mat4 u_projTrans;
+            varying vec4 v_color;
+            varying vec2 v_texCoords;
+            void main() {
+                v_color = a_color;
+                v_texCoords = a_texCoord0;
+                gl_Position = u_projTrans * a_position;
+            }
+            """;
+        String fragment = """
+            #ifdef GL_ES
+            precision mediump float;
+            #endif
+            varying vec4 v_color;
+            varying vec2 v_texCoords;
+            uniform sampler2D u_texture;
+            uniform vec2 u_size;
+            uniform float u_mosaic;
+            uniform float u_pixelate;
+            uniform float u_whirl;
+            uniform float u_fisheye;
+            uniform float u_color;
+            uniform float u_brightness;
+            uniform float u_ghost;
+            void main() {
+                vec2 coord = v_texCoords;
+                if (u_mosaic != 0.0) {
+                    coord = fract(coord * u_mosaic);
+                }
+                if (u_pixelate != 0.0) {
+                    vec2 texel = coord * u_size;
+                    texel = (floor(texel / u_pixelate) + 0.5) * u_pixelate;
+                    coord = texel / u_size;
+                }
+                if (u_whirl != 0.0) {
+                    vec2 d = (coord - 0.5) * u_size;
+                    float maxDist = length(u_size * 0.5);
+                    float radius = clamp(length(d) / maxDist, 0.0, 1.0);
+                    float angle = (1.0 - radius) * (1.0 - radius) * radians(u_whirl);
+                    float s = sin(angle);
+                    float c = cos(angle);
+                    d = vec2(d.x * c - d.y * s, d.x * s + d.y * c);
+                    coord = d / u_size + 0.5;
+                }
+                if (u_fisheye != 0.0) {
+                    vec2 d = (coord - 0.5) * 2.0;
+                    float dist = length(d);
+                    float angle = atan(d.y, d.x);
+                    float radius = pow(dist, 1.0 / (1.0 + u_fisheye / 100.0));
+                    coord = vec2(cos(angle), sin(angle)) * radius / 2.0 + 0.5;
+                }
+                vec4 texel = texture2D(u_texture, coord);
+                vec3 rgb = texel.rgb * v_color.rgb;
+                rgb += u_brightness / 100.0;
+                float angle = radians(u_color * 1.8);
+                vec3 yiq = vec3(
+                    0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b,
+                    0.596 * rgb.r - 0.274 * rgb.g - 0.322 * rgb.b,
+                    0.211 * rgb.r - 0.523 * rgb.g + 0.312 * rgb.b);
+                float s = sin(angle);
+                float c = cos(angle);
+                vec2 chroma = vec2(yiq.g * c - yiq.b * s, yiq.g * s + yiq.b * c);
+                vec3 outRgb = vec3(
+                    yiq.r + 0.956 * chroma.x + 0.621 * chroma.y,
+                    yiq.r - 0.272 * chroma.x - 0.647 * chroma.y,
+                    yiq.r - 1.106 * chroma.x + 1.703 * chroma.y);
+                float alpha = texel.a * (1.0 - u_ghost / 100.0);
+                gl_FragColor = vec4(clamp(outRgb, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
+            }
+            """;
+        com.badlogic.gdx.graphics.glutils.ShaderProgram shader =
+            new com.badlogic.gdx.graphics.glutils.ShaderProgram(vertex, fragment);
+        if (!shader.isCompiled()) {
+            System.err.println("effects shader compile failed: " + shader.getLog());
+            return null;
+        }
+        return shader;
     }
 
     private TileTexture tileTexture(Target target) {
@@ -412,6 +536,7 @@ public final class StageRenderer implements Disposable {
         tileTextures.clear();
         if (penTexture != null) penTexture.dispose();
         if (monitorTexture != null) monitorTexture.dispose();
+        if (effectsShader != null) effectsShader.dispose();
         batch.dispose();
     }
 }

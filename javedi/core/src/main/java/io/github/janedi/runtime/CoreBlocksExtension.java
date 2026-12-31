@@ -28,9 +28,9 @@ public final class CoreBlocksExtension {
         registry.command("motion_setrotationstyle", CoreBlocksExtension::setRotationStyle);
         registry.command("sensing_setdragmode", CoreBlocksExtension::setDragMode);
         registry.command("looks_gotofrontback", CoreBlocksExtension::goToFrontBack);
-        registry.command("looks_seteffectto", CoreBlocksExtension::setEffect);
-        registry.command("looks_changeeffectby", CoreBlocksExtension::changeEffect);
-        registry.command("looks_cleargraphiceffects", CoreBlocksExtension::clearEffects);
+        registry.command("looks_seteffectto", this::setEffect);
+        registry.command("looks_changeeffectby", this::changeEffect);
+        registry.command("looks_cleargraphiceffects", this::clearEffects);
         registry.reporter("looks_effect", CoreBlocksExtension::effectValue);
     }
 
@@ -116,19 +116,21 @@ public final class CoreBlocksExtension {
         return Math.sqrt((target.x - x) * (target.x - x) + (target.y - y) * (target.y - y));
     }
 
-    private static void setEffect(BlockRegistry.Context context) {
+    private void setEffect(BlockRegistry.Context context) {
         setEffectValue(context.target(), context.text("EFFECT").toLowerCase(Locale.ROOT),
             context.number("VALUE"));
+        vm.requestRedraw();
     }
 
-    private static void changeEffect(BlockRegistry.Context context) {
+    private void changeEffect(BlockRegistry.Context context) {
         Sb3Project.Target target = context.target();
         String effect = context.text("EFFECT").toLowerCase(Locale.ROOT);
         if (!hasEffect(target, effect)) return;
         setEffectValue(target, effect, effectOf(target, effect) + context.number("CHANGE"));
+        vm.requestRedraw();
     }
 
-    private static void clearEffects(BlockRegistry.Context context) {
+    private void clearEffects(BlockRegistry.Context context) {
         Sb3Project.Target target = context.target();
         target.color = 0;
         target.fisheye = 0;
@@ -137,6 +139,7 @@ public final class CoreBlocksExtension {
         target.mosaic = 0;
         target.brightness = 0;
         target.ghost = 0;
+        vm.requestRedraw();
     }
 
     /** 对齐 Gandi goToFront/goToBack：调整角色层序，舞台渲染按 layerOrder 重排。 */

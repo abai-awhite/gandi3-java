@@ -160,8 +160,12 @@ public final class PenExtension {
         return (height / 2.0 - stageY) * scaleY();
     }
 
-    public boolean moved(Sb3Project.Target target, float oldX, float oldY) {
-        if (oldX == target.x && oldY == target.y) return false;
+    /** 克隆删除或绿旗重置时注销该目标的画笔状态（对齐 Gandi disposeTarget）。 */
+    public void dispose(Sb3Project.Target target) {
+        states.remove(target);
+    }
+
+    public boolean moved(Sb3Project.Target target, float oldX, float oldY) {        if (oldX == target.x && oldY == target.y) return false;
         State pen = states.get(target);
         if (pen != null && pen.down) {
             drawLine(pen, oldX, oldY, target.x, target.y);
