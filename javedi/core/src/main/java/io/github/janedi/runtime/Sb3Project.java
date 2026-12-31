@@ -297,6 +297,29 @@ public final class Sb3Project {
         }
     }
 
+    /** 声音资产元数据：播放时长 = 采样数 / 采样率。 */
+    public static final class Sound {
+        public final String name;
+        public final String md5ext;
+        public final String dataFormat;
+        public final int rate;
+        public final long sampleCount;
+
+        Sound(JsonValue sound) {
+            name = sound.getString("name", "");
+            dataFormat = sound.getString("dataFormat", "");
+            md5ext = sound.getString("md5ext", sound.getString("assetId", "") + "." + dataFormat);
+            rate = sound.getInt("rate", 0);
+            sampleCount = sound.getLong("sampleCount", 0);
+        }
+
+        /** 对齐 Gandi 声音时长：sampleCount / rate（秒），缺元数据时返回 -1。 */
+        public long durationMs() {
+            if (rate <= 0 || sampleCount <= 0) return -1;
+            return Math.round(sampleCount / (double) rate * 1000.0);
+        }
+    }
+
     public static final class Costume {
         public final String id;
         public final String name;
@@ -524,6 +547,7 @@ public final class Sb3Project {
         /** Gandi 瓦片地图（gandi.tilemap）；不是地图角色则为 null。 */
         public final Tilemap tilemap;
         public final List<Costume> costumes = new ArrayList<>();
+        public final List<Sound> sounds = new ArrayList<>();
         public final Map<String, Variable> variables = new LinkedHashMap<>();
         public final Map<String, ScratchList> lists = new LinkedHashMap<>();
         public final Map<String, JsonValue> blocks = new LinkedHashMap<>();
@@ -562,6 +586,12 @@ public final class Sb3Project {
             if (costumeValues != null) {
                 for (JsonValue costume : costumeValues) {
                     costumes.add(new Costume(costume));
+                }
+            }
+            JsonValue soundValues = target.get("sounds");
+            if (soundValues != null) {
+                for (JsonValue sound : soundValues) {
+                    sounds.add(new Sound(sound));
                 }
             }
             JsonValue variableValues = target.get("variables");
@@ -624,6 +654,14 @@ public final class Sb3Project {
                 lists.put(entry.getKey(), entry.getValue().copy());
             }
             isOriginal = false;
+        }
+
+        /** 按名称查找声音（Gandi _getSoundIndex 的名称路径）。 */
+        public Sound sound(String name) {
+            for (Sound sound : sounds) {
+                if (sound.name.equals(name)) return sound;
+            }
+            return null;
         }
 
         void reset() {

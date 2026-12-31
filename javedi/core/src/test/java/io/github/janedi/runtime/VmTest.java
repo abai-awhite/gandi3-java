@@ -1136,6 +1136,36 @@ class VmTest {
         assertTrue(vm.unsupportedOpcodes.isEmpty());
     }
 
+    @Test void soundBlocksParseAndRunHeadless() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "sounds":[{"name":"meow","assetId":"meow","md5ext":"meow.wav","dataFormat":"wav",
+                     "rate":22050,"sampleCount":44100}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"vol"},
+            "vol":{"opcode":"sound_setvolumeto","next":"play","inputs":{"VOLUME":[1,[4,"40"]]}},
+            "play":{"opcode":"sound_playuntildone","next":"louder","inputs":{"SOUND_MENU":[1,"menu"]}},
+            "menu":{"opcode":"sound_sounds_menu","fields":{"SOUND_MENU":["meow",null]}},
+            "louder":{"opcode":"sound_changevolumeby","next":"check","inputs":{"VOLUME":[1,[4,"30"]]}},
+            "check":{"opcode":"data_setvariableto","next":null,
+                     "inputs":{"VALUE":[2,"volrep"]},"fields":{"VARIABLE":["r","rid"]}},
+            "volrep":{"opcode":"sound_volume"}
+          },
+          "variables":{"rid":["r",""]}}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        var sprite = project.targets.get(0);
+        assertEquals(1, sprite.sounds.size());
+        assertEquals(2000, sprite.sounds.get(0).durationMs(), "44100 采样 / 22050Hz = 2 秒");
+        // headless 无音频后端：播放失败时 playuntildone 不等待，本步直接走完。
+        vm.step(0);
+        assertEquals(70, sprite.volume, 0.001, "音量 40+30 且 clamp 0..100");
+        assertEquals(70, ((Number) sprite.variables.get("rid").value).doubleValue(), 0.001);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
     @Test void rejectsInvalidPackages() throws Exception {
         assertThrows(IOException.class, () -> Sb3Project.load(new byte[]{1,2,3}));
         assertThrows(IOException.class, () -> Sb3Project.load(zip("{")));

@@ -63,6 +63,8 @@ public final class Vm {
     /** 边沿 hat 的旧条件值缓存（target → 块 id → 上一帧条件值），对齐 _edgeActivatedHatValues。 */
     private final java.util.IdentityHashMap<Sb3Project.Target, HashMap<String, Boolean>> edgeValues =
         new java.util.IdentityHashMap<>();
+    /** 音频设备：headless 环境降级为 no-op。 */
+    final SoundPlayer soundPlayer;
     /** 当前存活克隆数，对齐 Gandi MAX_CLONES = 300。 */
     private int cloneCount;
 
@@ -141,6 +143,7 @@ public final class Vm {
         this.pen = new PenExtension(extensions, project.stageWidth, project.stageHeight);
         this.geometry = new ScratchGeometry(project);
         this.collisionShapes = new CollisionShapes();
+        soundPlayer = new SoundPlayer(md5ext -> project.asset(md5ext));
         new StringsExtension(extensions);
         new ComparisonsExtension(extensions);
         new CoreBlocksExtension(extensions, this);
@@ -755,6 +758,22 @@ public final class Vm {
                     setBackdrop(stage, value);
                 }
             }
+            case "sound_play", "sound_playuntildone" -> {
+                long durationMs = soundPlayer.play(target, target.sound(field(block, "SOUND_MENU", 0)));
+                if (opcode.endsWith("untildone") && durationMs >= 0) {
+                    // Gandi playSoundAndWait：播放成功才等待播完（时长来自声音元数据）。
+                    scheduleWait(thread, durationMs / 1000.0);
+                    redrawRequested = true;
+                    return true;
+                }
+            }
+            case "sound_stopallsounds" -> soundPlayer.stopAll();
+            case "sound_setvolumeto" -> {
+                target.volume = Math.max(0, Math.min(100, num(input(thread, block, "VOLUME"))));
+            }
+            case "sound_changevolumeby" -> {
+                target.volume = Math.max(0, Math.min(100, target.volume + num(input(thread, block, "VOLUME"))));
+            }
             case "motion_ifonedgebounce" -> ifOnEdgeBounce(target);
             // 边沿 hat 谓词（Gandi 老路：执行 hat 块取布尔返回值）；只由 pollEdgeHats 的探针线程调用。
             case "event_whengreaterthan" -> {
@@ -1245,6 +1264,8 @@ public final class Vm {
                 thread.stack.peek().parameters.getOrDefault(field(block, "VALUE", 0), 0);
             case "sensing_keyoptions" -> field(block, "KEY_OPTION", 0);
             case "control_create_clone_of_menu" -> field(block, "CLONE_OPTION", 0);
+            case "sound_sounds_menu" -> field(block, "SOUND_MENU", 0);
+            case "sound_volume" -> thread.target.volume;
             case "sensing_keypressed" -> {
                 String key = String.valueOf(nested(thread, block, "KEY_OPTION", depth)).toLowerCase(Locale.ROOT);
                 yield key.equals("any") ? !keys.isEmpty() : keys.contains(key);
