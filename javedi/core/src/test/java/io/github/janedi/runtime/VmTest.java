@@ -1330,6 +1330,94 @@ class VmTest {
         assertTrue(vm.unsupportedOpcodes.isEmpty());
     }
 
+    @Test void jsExtensionFromSb3RunsDirectly() throws Exception {
+        // 对齐 examples/java-blocks/editor-extension.js 的作品级 JS 扩展：
+        // data URL 存在 extensionURLs，GraalJS 直接执行，无需任何 Java 移植。
+        String js = """
+            (function (Scratch) {
+                'use strict';
+                class ExampleExtension {
+                    getInfo () {
+                        return {
+                            id: 'example',
+                            name: 'Java 示例',
+                            blocks: [
+                                {
+                                    opcode: 'double',
+                                    blockType: Scratch.BlockType.REPORTER,
+                                    text: '[VALUE] 的两倍',
+                                    arguments: {VALUE: {type: Scratch.ArgumentType.NUMBER, defaultValue: 21}}
+                                },
+                                {
+                                    opcode: 'move',
+                                    blockType: Scratch.BlockType.COMMAND,
+                                    text: 'x 坐标增加 [DX]',
+                                    arguments: {DX: {type: Scratch.ArgumentType.NUMBER, defaultValue: 5}}
+                                },
+                                {
+                                    opcode: 'wait',
+                                    blockType: Scratch.BlockType.COMMAND,
+                                    text: '等待 [SECONDS] 秒',
+                                    arguments: {SECONDS: {type: Scratch.ArgumentType.NUMBER, defaultValue: 0}}
+                                }
+                            ]
+                        };
+                    }
+                    double (args) {
+                        return Scratch.Cast.toNumber(args.VALUE) * 2;
+                    }
+                    move (args, util) {
+                        util.target.setXY(util.target.x + Scratch.Cast.toNumber(args.DX), util.target.y);
+                    }
+                    wait (args, util) {
+                        if (util.stackTimerNeedsInit()) {
+                            util.startStackTimer(Math.max(0, Scratch.Cast.toNumber(args.SECONDS)) * 1000);
+                            util.yield();
+                        } else if (!util.stackTimerFinished()) {
+                            util.yield();
+                        }
+                    }
+                }
+                Scratch.extensions.register(new ExampleExtension());
+            })(Scratch);
+            """;
+        String dataUrl = "data:text/javascript,"
+            + java.net.URLEncoder.encode(js, java.nio.charset.StandardCharsets.UTF_8);
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"isStage":true,"name":"Stage","blocks":{}},
+         {"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"move"},
+            "move":{"opcode":"example_move","next":"wait","inputs":{"DX":[1,[4,"47"]]}},
+            "wait":{"opcode":"example_wait","next":"check","inputs":{"SECONDS":[1,[4,"0.3"]]}},
+            "check":{"opcode":"data_setvariableto","next":null,
+                     "inputs":{"VALUE":[2,"dbl"]},"fields":{"VARIABLE":["r","rid"]}},
+            "dbl":{"opcode":"example_double","inputs":{"VALUE":[1,[4,"21"]]}}
+          },
+          "variables":{"rid":["r",""]}}],
+        "extensions":["example"],
+        "extensionURLs":{"example":"DATAURL"}}
+        """.replace("DATAURL", dataUrl)));
+        assertEquals(1, project.extensionSources.size(), "JS 扩展源码已从 data URL 解码");
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        var sprite = project.targets.get(1);
+        // move(47) → wait(0.3s) → check：JS 命令让出语义与原生块一致。
+        vm.step(0);
+        System.err.println("DBG jsExt unsupported=" + vm.unsupportedOpcodes);
+        System.err.println("DBG x=" + sprite.x);
+        assertEquals(47, sprite.x, 0.001, "JS 扩展 move 命令执行");
+        vm.step(0.3f);
+        vm.step(0.3f);
+        assertEquals(47, sprite.x, 0.001);
+        assertEquals(42, ((Number) sprite.variables.get("rid").value).doubleValue(), 0.001,
+            "JS 扩展 reporter 返回 21×2");
+        assertFalse(vm.unsupportedOpcodes.contains("example_move"), "JS 扩展块不再算 unsupported");
+        assertFalse(vm.unsupportedOpcodes.contains("example_double"));
+        assertFalse(vm.unsupportedOpcodes.contains("example_wait"));
+    }
+
     @Test void rejectsInvalidPackages() throws Exception {
         assertThrows(IOException.class, () -> Sb3Project.load(new byte[]{1,2,3}));
         assertThrows(IOException.class, () -> Sb3Project.load(zip("{")));

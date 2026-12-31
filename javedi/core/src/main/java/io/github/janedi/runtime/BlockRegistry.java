@@ -23,6 +23,7 @@ public final class BlockRegistry {
         private final Map<String, Object> arguments = new LinkedHashMap<>();
         private boolean yielded;
         private double waitSeconds;
+        private Object state;
 
         Context(Sb3Project project, Sb3Project.Target target, JsonValue block,
                 Function<String, Object> inputs) {
@@ -30,6 +31,19 @@ public final class BlockRegistry {
             this.target = target;
             this.block = block;
             this.inputs = inputs;
+        }
+
+        public String opcode() {
+            return block.getString("opcode", "");
+        }
+
+        /** 跨让出的块级状态槽（JS 扩展的 util.stackFrame 由此持久化）。 */
+        public Object state() {
+            return state;
+        }
+
+        public void state(Object value) {
+            state = value;
         }
 
         public Sb3Project project() {

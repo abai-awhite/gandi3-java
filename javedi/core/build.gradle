@@ -5,6 +5,9 @@ dependencies {
   testImplementation platform('org.junit:junit-bom:5.11.4')
   testImplementation 'org.junit.jupiter:junit-jupiter'
   testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+  // 直接运行 Gandi/Scratch 作品携带的 JS 扩展（extensionURLs）。
+  implementation 'org.graalvm.polyglot:polyglot:25.0.1'
+  implementation 'org.graalvm.polyglot:js:25.0.1'
   implementation 'org.apache.xmlgraphics:batik-transcoder:1.19'
   implementation 'org.apache.xmlgraphics:batik-codec:1.19'
   api "com.badlogicgames.ashley:ashley:$ashleyVersion"

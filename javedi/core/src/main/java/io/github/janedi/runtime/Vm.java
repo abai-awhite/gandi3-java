@@ -30,9 +30,9 @@ public final class Vm {
     /** 对齐 Gandi Cast.toListIndex 的无效标记。 */
     private static final int LIST_INVALID = -1;
     private static final int LIST_ALL = -2;
-    private final Sb3Project project;
+    final Sb3Project project;
     private final List<ThreadState> threads = new ArrayList<>();
-    private final Set<String> keys = new HashSet<>();
+    final Set<String> keys = new HashSet<>();
     public final Set<String> unsupportedOpcodes = new LinkedHashSet<>();
     private final Random random = new Random();
     private final BlockRegistry extensions = new BlockRegistry();
@@ -49,11 +49,11 @@ public final class Vm {
     private long stepCounter;
     /** 本逻辑步内新启动线程计数，确保同一步新触发的帽子能被调度到。 */
     private long spawnCounter;
-    private boolean redrawRequested;
+    boolean redrawRequested;
     private int evaluationBudget;
-    private double mouseX;
-    private double mouseY;
-    private boolean mouseDown;
+    double mouseX;
+    double mouseY;
+    boolean mouseDown;
     private Sb3Project.Target mousePressTarget;
     private double mousePressX;
     private double mousePressY;
@@ -65,6 +65,8 @@ public final class Vm {
         new java.util.IdentityHashMap<>();
     /** 音频设备：headless 环境降级为 no-op。 */
     final SoundPlayer soundPlayer;
+    /** 作品携带的 JS 扩展运行时；无扩展时为 null。 */
+    JsExtensionRuntime extensionsJs;
 
     /** 颜色碰撞的舞台像素探针（渲染层注入；headless 为 null 时颜色碰撞恒 false）。 */
     public void setColorProbe(ScratchGeometry.RectProbe probe) {
@@ -216,6 +218,16 @@ public final class Vm {
         new StringsExtension(extensions);
         new ComparisonsExtension(extensions);
         new CoreBlocksExtension(extensions, this);
+        if (!project.extensionSources.isEmpty()) {
+            // 作品携带的 JS 扩展（extension.js）：GraalJS 直接执行，无需移植。
+            JsExtensionRuntime jsRuntime = new JsExtensionRuntime(this, project.extensionSources);
+            if (!jsRuntime.isEmpty()) {
+                jsRuntime.register(extensions);
+                extensionsJs = jsRuntime;
+            } else {
+                jsRuntime.close();
+            }
+        }
         setFramerate(project.framerate);
         setTurboMode(project.turbo);
         setInterpolation(project.interpolation);
@@ -1112,9 +1124,12 @@ public final class Vm {
                 if (command == null) {
                     unsupportedOpcodes.add(opcode);
                 } else {
+                    Frame caller = thread.stack.peek();
                     var context = new BlockRegistry.Context(project, target, block,
                         name -> input(thread, block, name));
+                    context.state(caller.scratch(frameCurrent(caller)));
                     command.execute(context);
+                    caller.scratch(frameCurrent(caller), context.state());
                     if (target.x != oldX || target.y != oldY) {
                         if (pen.moved(target, oldX, oldY)) redrawRequested = true;
                     }
@@ -1139,6 +1154,11 @@ public final class Vm {
             if (pen.moved(target, oldX, oldY)) redrawRequested = true;
         }
         return false;
+    }
+
+    /** 当前正在执行的块 id：跨让出的块级状态（JS 扩展 stackFrame）以此为键。 */
+    private static String frameCurrent(Frame frame) {
+        return frame.current;
     }
 
     private record Procedure(Sb3Project.Target target, JsonValue definition, JsonValue mutation) { }
@@ -1294,7 +1314,7 @@ public final class Vm {
     }
 
     /** 对齐 Gandi formatBubble：空文本清除气泡，think 用思考样式。 */
-    private void setBubble(Sb3Project.Target target, String text, boolean think) {
+    void setBubble(Sb3Project.Target target, String text, boolean think) {
         if (target.sayText == null && text == null && target.sayThink == think) return;
         target.sayText = text;
         target.sayThink = think;
@@ -1745,7 +1765,7 @@ public final class Vm {
         return String.valueOf(value);
     }
 
-    private static boolean bool(Object value) {
+    static boolean bool(Object value) {
         if (value instanceof Boolean booleanValue) {
             return booleanValue;
         }

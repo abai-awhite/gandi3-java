@@ -109,7 +109,8 @@ jar {
 // the duplicatesStrategy matters starting in Gradle 7.0; this setting works.
   duplicatesStrategy = DuplicatesStrategy.EXCLUDE
   dependsOn configurations.runtimeClasspath
-  from({ configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) } }) {
+  // GraalJS 的 js artifact 是 pom 引导（真 jar 是 js-language），跳过非 jar 文件。
+  from({ configurations.runtimeClasspath.filter { it.name.endsWith('.jar') }.collect { zipTree(it) } }) {
     exclude 'META-INF/services/org.spongepowered.asm.service.IMixinService'
     exclude 'META-INF/services/org.spongepowered.asm.service.IMixinServiceBootstrap'
     exclude 'META-INF/services/org.spongepowered.asm.service.IGlobalPropertyService'

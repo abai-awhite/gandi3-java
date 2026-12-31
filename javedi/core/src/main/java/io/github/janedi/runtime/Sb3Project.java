@@ -31,6 +31,8 @@ public final class Sb3Project {
 
     public final List<Target> targets = new ArrayList<>();
     public final List<Monitor> monitors = new ArrayList<>();
+    /** 作品携带的 JS 扩展源码（extensionURLs）：id → 已解码的 JS 文本。 */
+    public final Map<String, String> extensionSources = new LinkedHashMap<>();
     public int stageWidth = 480;
     public int stageHeight = 360;
     /** 作品帧率（VM 每秒步数）；0 表示跟随屏幕刷新，默认 30。 */
@@ -99,6 +101,15 @@ public final class Sb3Project {
             for (JsonValue target : targets) {
                 project.targets.add(new Target(target));
             }
+            JsonValue extensionUrls = root.get("extensionURLs");
+            if (extensionUrls != null && extensionUrls.isObject()) {
+                for (JsonValue url : extensionUrls) {
+                    String source = decodeExtensionSource(url.asString());
+                    if (!source.isBlank()) {
+                        project.extensionSources.put(url.name, source);
+                    }
+                }
+            }
             project.resolveCostumes();
             JsonValue monitorValues = root.get("monitors");
             if (monitorValues != null && monitorValues.isArray()) {
@@ -141,8 +152,32 @@ public final class Sb3Project {
         }
     }
 
-    private static JsonValue projectOptions(JsonValue root) {
-        JsonValue targets = root.get("targets");
+    /** 解码 data URL（base64 或百分号编码）或裸 JS 文本。 */
+    private static String decodeExtensionSource(String raw) {
+        if (raw == null) return "";
+        String value = raw.trim();
+        if (value.startsWith("data:")) {
+            int comma = value.indexOf(',');
+            if (comma < 0) return "";
+            String metadata = value.substring(5, comma);
+            String payload = value.substring(comma + 1);
+            if (metadata.contains(";base64")) {
+                try {
+                    return new String(java.util.Base64.getDecoder().decode(payload), java.nio.charset.StandardCharsets.UTF_8);
+                } catch (IllegalArgumentException error) {
+                    return "";
+                }
+            }
+            try {
+                return java.net.URLDecoder.decode(payload, java.nio.charset.StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException error) {
+                return payload;
+            }
+        }
+        return value;
+    }
+
+    private static JsonValue projectOptions(JsonValue root) {        JsonValue targets = root.get("targets");
         if (targets != null) {
             for (JsonValue target : targets) {
                 if (target.isObject() && target.getBoolean("isStage", false)) {
