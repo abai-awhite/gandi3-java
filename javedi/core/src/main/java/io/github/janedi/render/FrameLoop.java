@@ -86,4 +86,15 @@ public final class FrameLoop {
         refresh = 0;
         stepCost = 0;
     }
+
+    /**
+     * 帧内插值进度（0..1），对齐 Gandi tw-frame-loop 的 progressInFrame：
+     * 补跑完逻辑步后剩余累计时间占单步时长的比例，供渲染层在
+     * 「步初快照 → 当前值」之间插值。0fps 模式无补帧概念，恒为 1。
+     */
+    public double interpolationAlpha() {
+        if (framerate == SCREEN_REFRESH) return 1.0;
+        double interval = stepSeconds();
+        return Math.max(0.0, Math.min(1.0, accumulator / interval));
+    }
 }

@@ -985,6 +985,62 @@ class VmTest {
             "ghost 单独走顶点色 alpha，不触发 shader 切换");
     }
 
+    @Test void interpolationSnapshotFeedsRenderLerp() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,"x":0,"y":0,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"},
+                      {"name":"c2","assetId":"c2","dataFormat":"svg"}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"move"},
+            "move":{"opcode":"motion_movesteps","inputs":{"STEPS":[1,[4,"10"]]}}
+          }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.setInterpolation(true);
+        vm.greenFlag();
+        var sprite = project.targets.get(0);
+        sprite.x = 0;
+        vm.step(0);
+        // 快照记录步初位置：步前 x=0，步后角色移动到 10。
+        assertEquals(0, sprite.prevX, 0.001);
+        assertEquals(10, sprite.x, 0.001);
+        assertEquals(0, sprite.prevY, 0.001);
+        // 插值函数按 Gandi 语义：方向 90→100 按向量加权，45 处取中点。
+        double mid = io.github.janedi.render.StageRenderer.interpolateDirection(90, 100, 0.5);
+        assertEquals(95, mid, 0.01);
+        // 两端都是 90 度整数角不插值。
+        assertEquals(180, io.github.janedi.render.StageRenderer.interpolateDirection(90, 180, 0.5), 0.001);
+        // 特效变化达到阈值（>=）视为瞬变；未达阈值按帧内进度插值。
+        assertEquals(80, io.github.janedi.render.StageRenderer.interpolateEffect(0, 80, 50, 0.5), 0.001);
+        assertEquals(20, io.github.janedi.render.StageRenderer.interpolateEffect(0, 40, 50, 0.5), 0.001);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void listMonitorBindsAndTracksRevision() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "lists":{"lid":["l",[]]},
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"add"},
+            "add":{"opcode":"data_addtolist","inputs":{"ITEM":[1,[10,"x"]]},"fields":{"LIST":["l","lid"]}}
+          }}],
+        "monitors":[{"id":"m","mode":"list","opcode":"data_listcontents","visible":true,
+          "x":5,"y":5,"params":{"LIST":"l","list":"lid"},"spriteName":"s","width":0,"height":0,
+          "sliderMin":0,"sliderMax":100,"isDiscrete":true}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        var monitor = project.monitors.get(0);
+        var list = project.targets.get(0).lists.get("lid");
+        assertTrue(monitor.list == list, "列表监视器应绑定到目标列表");
+        long before = list.revision;
+        vm.step(0);
+        assertEquals(1, list.value.size());
+        assertTrue(list.revision > before, "列表修改应推进版本号供监视器重绘");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
     @Test void rejectsInvalidPackages() throws Exception {
         assertThrows(IOException.class, () -> Sb3Project.load(new byte[]{1,2,3}));
         assertThrows(IOException.class, () -> Sb3Project.load(zip("{")));

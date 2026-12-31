@@ -117,6 +117,8 @@ public final class ScratchApplication extends ApplicationAdapter {
             ? FrameLoop.RENDER_FRAME_SECONDS
             : Math.min(Gdx.graphics.getDeltaTime(), 0.25);
         frameLoop.advance(elapsed, () -> vm.step((float) frameLoop.stepSeconds()));
+        // 对齐 Gandi 补帧：插值开启时按帧内进度在步初快照与当前值之间取渲染状态。
+        renderer.setInterpolationAlpha(project.interpolation ? (float) frameLoop.interpolationAlpha() : 1f);
         renderer.render();
         frames++;
         if (screenshot != null && frames == (frameLimit > 0 ? frameLimit : 1)) {

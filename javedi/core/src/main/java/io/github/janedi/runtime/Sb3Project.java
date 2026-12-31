@@ -222,7 +222,26 @@ public final class Sb3Project {
                     if (monitor.variable != null) break;
                 }
             }
+            if ("data_listcontents".equals(monitor.opcode) || "list".equals(monitor.mode)) {
+                monitor.list = findList(preferred, monitor.variableName);
+                if (monitor.list == null) {
+                    for (Target target : targets) {
+                        monitor.list = findList(target, monitor.variableName);
+                        if (monitor.list != null) break;
+                    }
+                }
+            }
         }
+    }
+
+    private static ScratchList findList(Target target, String key) {
+        if (target == null) return null;
+        ScratchList byId = target.lists.get(key);
+        if (byId != null) return byId;
+        for (ScratchList list : target.lists.values()) {
+            if (list.name.equals(key)) return list;
+        }
+        return null;
     }
 
     private static Variable findVariable(Target target, String key) {
@@ -252,6 +271,8 @@ public final class Sb3Project {
         public final double sliderMax;
         public final boolean isDiscrete;
         public Variable variable;
+        /** 列表监视器（opcode=data_listcontents / mode=list）绑定的列表；非列表监视器为 null。 */
+        public ScratchList list;
 
         Monitor(JsonValue monitor, int stageWidth, int stageHeight) {
             id = monitor.getString("id", "");
@@ -442,6 +463,8 @@ public final class Sb3Project {
         public final String name;
         public final ArrayList<Object> value;
         private final ArrayList<Object> initial;
+        /** 内容版本号：监视器层据此判断是否需要重绘（对齐 scratch-vm 的 variable version）。 */
+        public long revision;
 
         ScratchList(String name, ArrayList<Object> value) {
             this.name = name;
@@ -452,6 +475,7 @@ public final class Sb3Project {
         void reset() {
             value.clear();
             value.addAll(initial);
+            revision++;
         }
 
         ScratchList copy() {
@@ -481,6 +505,19 @@ public final class Sb3Project {
         public double ghost;
         public int currentCostume;
         public int layerOrder;
+        /** tw-interpolate 步初快照：渲染层按（快照 → 当前值）× 帧内进度插值；仅运行时使用。 */
+        public double prevX;
+        public double prevY;
+        public double prevDirection;
+        public double prevSize;
+        public int prevCostume;
+        public double prevColor;
+        public double prevBrightness;
+        public double prevGhost;
+        public double prevFisheye;
+        public double prevWhirl;
+        public double prevPixelate;
+        public double prevMosaic;
         /** Gandi 引擎存档（extensionStorage['gandi3.engine']），碰撞体等数据；没有则为 null。 */
         public final JsonValue engineStore;
         /** Gandi 瓦片地图（gandi.tilemap）；不是地图角色则为 null。 */

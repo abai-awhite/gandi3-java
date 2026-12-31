@@ -49,6 +49,12 @@ public final class StageRenderer implements Disposable {
     private byte[] monitorRgba;
     /** 组合图形特效着色器；null 表示尚未创建（无 GL 上下文时不加载）。 */
     private com.badlogic.gdx.graphics.glutils.ShaderProgram effectsShader;
+    /** 帧内插值进度（0..1）；1 表示直接用当前值。由 ScratchApplication 按 FrameLoop 设置。 */
+    private float interpolationAlpha = 1f;
+
+    public void setInterpolationAlpha(float alpha) {
+        interpolationAlpha = Float.isFinite(alpha) ? Math.max(0f, Math.min(1f, alpha)) : 1f;
+    }
 
     public StageRenderer(Sb3Project project) {
         this(project, null);
@@ -218,14 +224,14 @@ public final class StageRenderer implements Disposable {
 
     private void draw(Target target) {
         if (!target.isStage && !target.visible) return;
-        double ghost = Double.isFinite(target.ghost) ? Math.max(0, Math.min(100, target.ghost)) : 0;
-        if (ghost >= 100) return;
         if (!target.isStage && target.tilemap != null) {
             TileTexture tilemap = tileTexture(target);
             if (tilemap != null) {
                 // 瓦片地图以逻辑尺寸 1:1 生成，pivotY 从顶部向下，转换为 SpriteBatch 的底部原点。
+                RenderedState state = stateOf(target, tilemap.width, tilemap.height);
+                if (state.ghost() >= 100) return;
                 drawSprite(target, tilemap.texture, tilemap.width, tilemap.height,
-                    tilemap.pivotX, tilemap.height - tilemap.pivotY, ghost);
+                    tilemap.pivotX, tilemap.height - tilemap.pivotY, state);
                 return;
             }
         }
@@ -258,7 +264,74 @@ public final class StageRenderer implements Disposable {
             originX = costume.pixelCenterX(texture.getWidth()) / logicalResolution;
             originY = height - costume.pixelCenterY(texture.getHeight()) / logicalResolution;
         }
-        drawSprite(target, texture, width, height, originX, originY, ghost);
+        RenderedState state = stateOf(target, width, height);
+        if (state.ghost() >= 100) return;
+        drawSprite(target, texture, width, height, originX, originY, state);
+    }
+
+    /** 渲染时的角色视图：位置/方向/大小与全套特效，可能是帧内插值结果。 */
+    private record RenderedState(double x, double y, double size, double direction,
+                                 double ghost, double color, double brightness,
+                                 double fisheye, double whirl, double pixelate, double mosaic) { }
+
+    /** 对齐 Gandi tw-interpolate.interpolate：按帧内进度在步初快照与当前值之间插值。 */
+    private RenderedState stateOf(Target target, double width, double height) {
+        double x = target.x;
+        double y = target.y;
+        double direction = target.direction;
+        double size = target.size;
+        double ghost = clampEffect(target.ghost);
+        double color = target.color;
+        double brightness = target.brightness;
+        double fisheye = target.fisheye;
+        double whirl = target.whirl;
+        double pixelate = target.pixelate;
+        double mosaic = target.mosaic;
+        if (interpolationAlpha < 1f) {
+            double dx = target.x - target.prevX;
+            double dy = target.y - target.prevY;
+            double distance = Math.sqrt(dx * dx + dy * dy);
+            // Gandi toleranceOf：大于容差的位移多半是「瞬移」，直接用终点不补。
+            double tolerance = Math.max(50, Math.min(240, 1.5 * (width + height)));
+            if (distance > 0.1 && distance < tolerance) {
+                x = target.prevX + dx * interpolationAlpha;
+                y = target.prevY + dy * interpolationAlpha;
+            }
+            // 造型变了就不补方向与缩放（换装是离散变化）。
+            if (target.prevCostume == target.currentCostume) {
+                direction = interpolateDirection(target.prevDirection, target.direction, interpolationAlpha);
+                size = target.prevSize + (target.size - target.prevSize) * interpolationAlpha;
+            }
+            ghost = clampEffect(interpolateEffect(target.prevGhost, target.ghost, 25, interpolationAlpha));
+            color = interpolateEffect(target.prevColor, target.color, 50, interpolationAlpha);
+            brightness = interpolateEffect(target.prevBrightness, target.brightness, 50, interpolationAlpha);
+            fisheye = interpolateEffect(target.prevFisheye, target.fisheye, 50, interpolationAlpha);
+            whirl = interpolateEffect(target.prevWhirl, target.whirl, 180, interpolationAlpha);
+            pixelate = interpolateEffect(target.prevPixelate, target.pixelate, 25, interpolationAlpha);
+            mosaic = interpolateEffect(target.prevMosaic, target.mosaic, 25, interpolationAlpha);
+        }
+        return new RenderedState(x, y, size, direction, ghost, color, brightness, fisheye, whirl, pixelate, mosaic);
+    }
+
+    /** Gandi 方向插值：两端都是 90 度整数角时不补；否则按角度向量加权，避免绕远路。 */
+    public static double interpolateDirection(double from, double to, double alpha) {
+        if (to % 90 == 0 && from % 90 == 0) return to;
+        double current = Math.toRadians(to);
+        double start = Math.toRadians(from);
+        return Math.toDegrees(Math.atan2(
+            Math.sin(current) * alpha + Math.sin(start) * (1 - alpha),
+            Math.cos(current) * alpha + Math.cos(start) * (1 - alpha)));
+    }
+
+    /** Gandi 特效插值：变化量达到阈值视为瞬变，直接用终点。 */
+    public static double interpolateEffect(double from, double to, double threshold, double alpha) {
+        double change = to - from;
+        if (change == 0 || Math.abs(change) >= threshold) return to;
+        return from + change * alpha;
+    }
+
+    private static double clampEffect(double value) {
+        return Double.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
     }
 
     /**
@@ -286,7 +359,7 @@ public final class StageRenderer implements Disposable {
     }
 
     private void drawSprite(Target target, Texture texture, float width, float height,
-                            float originX, float originY, double ghost) {
+                            float originX, float originY, RenderedState state) {
         if (!Float.isFinite(originX) || !Float.isFinite(originY)) return;
         float centerX = stageWidth / 2f;
         float centerY = stageHeight / 2f;
@@ -294,13 +367,15 @@ public final class StageRenderer implements Disposable {
         float scaleY = 1;
         float rotation = 0;
         if (!target.isStage) {
-            centerX += target.x;
-            centerY += target.y;
-            scaleX = scaleY = target.size / 100f;
+            centerX += (float) state.x();
+            centerY += (float) state.y();
+            float sizeScale = (float) (state.size() / 100.0);
+            if (!Float.isFinite(sizeScale)) sizeScale = 1;
+            scaleX = scaleY = sizeScale;
             if ("left-right".equals(target.rotationStyle)) {
-                if (target.direction % 360 < 0) scaleX = -scaleX;
+                if (state.direction() % 360 < 0) scaleX = -scaleX;
             } else if (!("don't rotate".equals(target.rotationStyle) || "do not rotate".equals(target.rotationStyle))) {
-                rotation = 90 - target.direction;
+                rotation = 90 - (float) state.direction();
             }
         }
         if (!Float.isFinite(centerX) || !Float.isFinite(centerY) || !Float.isFinite(scaleX) || !Float.isFinite(rotation)) return;
@@ -312,19 +387,20 @@ public final class StageRenderer implements Disposable {
         }
         // 对齐 Gandi RenderWebGL：graphic effects 由 GPU 着色器逐特效施加，
         // 无特效时保持默认管线（ghost 走顶点色 alpha），避免切换 shader 的开销。
-        boolean hasEffects = hasGraphicEffects(target);
+        boolean hasEffects = nonZero(state.mosaic()) || nonZero(state.pixelate()) || nonZero(state.whirl())
+            || nonZero(state.fisheye()) || nonZero(state.color()) || nonZero(state.brightness());
         if (hasEffects) {
             if (effectsShader == null) effectsShader = createEffectsShader();
             if (effectsShader != null) {
                 if (batch.getShader() != effectsShader) batch.setShader(effectsShader);
                 effectsShader.setUniformf("u_size", width, height);
-                effectsShader.setUniformf("u_mosaic", (float) safeEffect(target.mosaic));
-                effectsShader.setUniformf("u_pixelate", (float) safeEffect(target.pixelate));
-                effectsShader.setUniformf("u_whirl", (float) safeEffect(target.whirl));
-                effectsShader.setUniformf("u_fisheye", (float) safeEffect(target.fisheye));
-                effectsShader.setUniformf("u_color", (float) safeEffect(target.color));
-                effectsShader.setUniformf("u_brightness", (float) safeEffect(target.brightness));
-                effectsShader.setUniformf("u_ghost", (float) ghost);
+                effectsShader.setUniformf("u_mosaic", (float) state.mosaic());
+                effectsShader.setUniformf("u_pixelate", (float) state.pixelate());
+                effectsShader.setUniformf("u_whirl", (float) state.whirl());
+                effectsShader.setUniformf("u_fisheye", (float) state.fisheye());
+                effectsShader.setUniformf("u_color", (float) state.color());
+                effectsShader.setUniformf("u_brightness", (float) state.brightness());
+                effectsShader.setUniformf("u_ghost", (float) state.ghost());
                 batch.setColor(1f, 1f, 1f, 1f);
                 batch.draw(texture, centerX - originX, centerY - originY, originX, originY,
                     width, height, scaleX, scaleY, rotation, 0, 0, texture.getWidth(), texture.getHeight(), false, false);
@@ -333,7 +409,7 @@ public final class StageRenderer implements Disposable {
                 return;
             }
         }
-        batch.setColor(1f, 1f, 1f, (float) (1 - ghost / 100.0));
+        batch.setColor(1f, 1f, 1f, (float) (1 - state.ghost() / 100.0));
         batch.draw(texture, centerX - originX, centerY - originY, originX, originY,
             width, height, scaleX, scaleY, rotation, 0, 0, texture.getWidth(), texture.getHeight(), false, false);
         batch.setColor(1f, 1f, 1f, 1f);
@@ -347,10 +423,6 @@ public final class StageRenderer implements Disposable {
 
     private static boolean nonZero(double value) {
         return Double.isFinite(value) && value != 0;
-    }
-
-    private static double safeEffect(double value) {
-        return Double.isFinite(value) ? value : 0;
     }
 
     /** 对齐 Gandi RenderWebGL 特效组合的 GLSL：mosaic→pixelate→whirl→fisheye→采样→亮度→色调→ghost。 */

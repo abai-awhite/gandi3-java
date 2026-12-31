@@ -126,9 +126,64 @@ public final class MonitorLayer {
             && "data_variable".equals(monitor.opcode);
     }
 
+    /** 对齐 scratch-gui 列表监视器：标题行 + 「序号 内容」行；空列表显示 (empty)。 */
+    private void drawListMonitor(Graphics2D graphics, Monitor monitor) {
+        Sb3Project.ScratchList list = monitor.list;
+        String label = list.name == null ? "" : list.name;
+        FontMetrics metrics = graphics.getFontMetrics();
+        double x = monitor.x;
+        double y = monitor.y;
+        double width = 124;
+        double rowHeight = 23;
+        double headerHeight = 22;
+        int rows = list.value.size();
+        double bodyHeight = (rows == 0 ? 1 : Math.min(rows, 256)) * rowHeight;
+        double height = headerHeight + bodyHeight + 6;
+
+        graphics.setColor(BACKGROUND);
+        graphics.fill(new RoundRectangle2D.Double(x, y, width, height, 8, 8));
+        graphics.setColor(BORDER);
+        graphics.setStroke(new BasicStroke(1f));
+        graphics.draw(new RoundRectangle2D.Double(x + 0.5, y + 0.5, width - 1, height - 1, 8, 8));
+
+        double baseline = y + (headerHeight - (metrics.getAscent() + metrics.getDescent())) / 2.0
+            + metrics.getAscent();
+        graphics.setColor(LABEL);
+        graphics.drawString(fitText(metrics, "(" + label + ")", (int) (width - 16)),
+            (float) (x + (width - metrics.stringWidth("(" + label + ")")) / 2.0), (float) baseline);
+
+        double textX = x + 8;
+        double indexWidth = metrics.stringWidth("888");
+        if (rows == 0) {
+            graphics.setColor(LABEL);
+            graphics.drawString("(empty)", (float) textX, (float) (y + headerHeight + rowHeight / 2.0 + 4));
+            return;
+        }
+        double clipBottom = y + height - 3;
+        for (int index = 0; index < Math.min(rows, 256); index++) {
+            double rowTop = y + headerHeight + index * rowHeight;
+            if (rowTop + rowHeight > clipBottom) break;
+            double rowBaseline = rowTop + (rowHeight - (metrics.getAscent() + metrics.getDescent())) / 2.0
+                + metrics.getAscent();
+            graphics.setColor(TRACK);
+            graphics.drawString(String.valueOf(index + 1), (float) textX, (float) rowBaseline);
+            String content = valueText(list.value.get(index));
+            double contentX = textX + indexWidth + 8;
+            double available = x + width - 8 - contentX;
+            String fitted = fitText(metrics, content, (int) Math.max(0, available));
+            graphics.setColor(LABEL);
+            graphics.drawString(fitted, (float) contentX, (float) rowBaseline);
+        }
+    }
+
     private static boolean isDrawable(Monitor monitor) {
         return monitor.visible && monitor.variable != null && "data_variable".equals(monitor.opcode)
             && !"list".equals(monitor.mode);
+    }
+
+    private static boolean isListMonitor(Monitor monitor) {
+        return monitor.visible && monitor.list != null
+            && ("data_listcontents".equals(monitor.opcode) || "list".equals(monitor.mode));
     }
 
     private String signature(double scale) {
@@ -137,6 +192,12 @@ public final class MonitorLayer {
             .append('@').append(scale);
         for (int index = 0; index < project.monitors.size(); index++) {
             Monitor monitor = project.monitors.get(index);
+            if (isListMonitor(monitor)) {
+                builder.append('|').append(index).append(",list,")
+                    .append(monitor.x).append(',').append(monitor.y)
+                    .append(',').append(monitor.list.revision).append(',').append(monitor.list.value.size());
+                continue;
+            }
             if (!isDrawable(monitor)) continue;
             builder.append('|').append(index).append(',').append(monitor.mode)
                 .append(',').append(monitor.x).append(',').append(monitor.y)
@@ -157,6 +218,10 @@ public final class MonitorLayer {
             graphics.scale(width / (double) project.stageWidth, height / (double) project.stageHeight);
             graphics.setFont(FONT);
             for (Monitor monitor : project.monitors) {
+                if (isListMonitor(monitor)) {
+                    drawListMonitor(graphics, monitor);
+                    continue;
+                }
                 if (!isDrawable(monitor)) continue;
                 drawMonitor(graphics, monitor);
             }

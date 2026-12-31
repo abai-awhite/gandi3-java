@@ -58,6 +58,8 @@ public final class Vm {
     private double mousePressX;
     private double mousePressY;
     private boolean mouseDragged;
+    /** 对齐 Gandi interpolationEnabled：开启时每逻辑步开始先拍帧初快照供渲染层插值。 */
+    private boolean interpolationEnabled;
     /** 当前存活克隆数，对齐 Gandi MAX_CLONES = 300。 */
     private int cloneCount;
 
@@ -141,6 +143,7 @@ public final class Vm {
         new CoreBlocksExtension(extensions, this);
         setFramerate(project.framerate);
         setTurboMode(project.turbo);
+        setInterpolation(project.interpolation);
     }
 
     /** 对齐 Gandi Runtime.setFramerate：0 表示跟随屏幕刷新（按 60Hz 步长）。 */
@@ -161,6 +164,28 @@ public final class Vm {
     /** Gandi RenderedTarget.setEffect 等视觉状态变化请求的重绘入口。 */
     public void requestRedraw() {
         redrawRequested = true;
+    }
+
+    public void setInterpolation(boolean interpolationEnabled) {
+        this.interpolationEnabled = interpolationEnabled;
+    }
+
+    /** 对齐 Gandi tw-interpolate.setupInitialState：逻辑步开始前记录各角色帧初状态。 */
+    private void snapshotInterpolation() {
+        for (Sb3Project.Target target : project.targets) {
+            target.prevX = target.x;
+            target.prevY = target.y;
+            target.prevDirection = target.direction;
+            target.prevSize = target.size;
+            target.prevCostume = target.currentCostume;
+            target.prevColor = target.color;
+            target.prevBrightness = target.brightness;
+            target.prevGhost = target.ghost;
+            target.prevFisheye = target.fisheye;
+            target.prevWhirl = target.whirl;
+            target.prevPixelate = target.pixelate;
+            target.prevMosaic = target.mosaic;
+        }
     }
 
     public double currentStepSeconds() {
@@ -401,6 +426,7 @@ public final class Vm {
         currentMs += delta * 1000.0;
         stepCounter++;
         redrawRequested = false;
+        if (interpolationEnabled) snapshotInterpolation();
         for (ThreadState thread : threads) {
             if (thread.status == ThreadStatus.YIELD_TICK) {
                 thread.status = ThreadStatus.RUNNING;
@@ -728,6 +754,7 @@ public final class Vm {
                 Sb3Project.ScratchList list = scratchList(thread, block);
                 if (list != null && list.value.size() < LIST_ITEM_LIMIT) {
                     list.value.add(input(thread, block, "ITEM"));
+                    list.revision++;
                 }
             }
             case "data_deleteoflist" -> {
@@ -739,10 +766,14 @@ public final class Vm {
                 } else if (index != LIST_INVALID) {
                     list.value.remove(index - 1);
                 }
+                if (index != LIST_INVALID) list.revision++;
             }
             case "data_deletealloflist" -> {
                 Sb3Project.ScratchList list = scratchList(thread, block);
-                if (list != null) list.value.clear();
+                if (list != null) {
+                    list.value.clear();
+                    list.revision++;
+                }
             }
             case "data_insertatlist" -> {
                 Sb3Project.ScratchList list = scratchList(thread, block);
@@ -750,6 +781,7 @@ public final class Vm {
                 int index = toListIndex(input(thread, block, "INDEX"), list.value.size() + 1, false);
                 if (index != LIST_INVALID && list.value.size() < LIST_ITEM_LIMIT) {
                     list.value.add(index - 1, input(thread, block, "ITEM"));
+                    list.revision++;
                 }
             }
             case "data_replaceitemoflist" -> {
@@ -758,6 +790,7 @@ public final class Vm {
                 int index = toListIndex(input(thread, block, "INDEX"), list.value.size(), false);
                 if (index != LIST_INVALID) {
                     list.value.set(index - 1, input(thread, block, "ITEM"));
+                    list.revision++;
                 }
             }
             case "data_showlist", "data_hidelist" -> {
