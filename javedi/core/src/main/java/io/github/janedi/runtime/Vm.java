@@ -65,6 +65,68 @@ public final class Vm {
         new java.util.IdentityHashMap<>();
     /** 音频设备：headless 环境降级为 no-op。 */
     final SoundPlayer soundPlayer;
+
+    /** 最近一次回答（sensing_answer）。 */
+    private String answer = "";
+    /** 当前提问状态：questionActive 为 true 时等待 UI 提交。 */
+    private String questionText = "";
+    private String questionInput = "";
+    private Sb3Project.Target questionAsker;
+    private boolean questionActive;
+    /** 桌面 UI 的回答监听；null 时 askAndWait 立即返回（headless 不挂起）。 */
+    private AnswerListener answerListener;
+
+    /** 对齐 Gandi sensing.ANSWER 事件：UI 收到用户提交后回调 Vm。 */
+    public interface AnswerListener {
+        void onQuestion(String question, Sb3Project.Target asker);
+    }
+
+    public void setAnswerListener(AnswerListener listener) {
+        answerListener = listener;
+    }
+
+    public boolean questionActive() {
+        return questionActive;
+    }
+
+    public String questionText() {
+        return questionText;
+    }
+
+    public String questionInput() {
+        return questionInput;
+    }
+
+    public Sb3Project.Target questionAsker() {
+        return questionAsker;
+    }
+
+    public String answer() {
+        return answer;
+    }
+
+    /** 提问激活时接收用户输入的字符（输入法字符由桌面层 keyTyped 转发）。 */
+    public void typeIntoAnswer(String text) {
+        if (questionActive && text != null) questionInput += text;
+    }
+
+    public void backspaceAnswer() {
+        if (questionActive && !questionInput.isEmpty()) {
+            questionInput = questionInput.substring(0, questionInput.length() - 1);
+        }
+    }
+
+    /** 用户提交回答：更新 answer 并唤醒等待中的线程。 */
+    public void submitAnswer() {
+        if (!questionActive) return;
+        answer = questionInput;
+        questionActive = false;
+        questionInput = "";
+        for (ThreadState thread : threads) {
+            thread.waitingForAnswer = false;
+        }
+        redrawRequested = true;
+    }
     /** 当前存活克隆数，对齐 Gandi MAX_CLONES = 300。 */
     private int cloneCount;
 
@@ -129,6 +191,8 @@ public final class Vm {
         ThreadStatus status = ThreadStatus.RUNNING;
         /** execute 显式要求让出后仍在同一逻辑步的下一轮继续（Gandi STATUS_YIELD）。 */
         boolean yieldSameStep;
+        /** askAndWait 的 Promise 等待：UI 提交回答后才继续。 */
+        boolean waitingForAnswer;
         boolean stopped;
 
         ThreadState(Sb3Project.Target target, String next, String hatOpcode) {
@@ -427,6 +491,8 @@ public final class Vm {
         mouseDragged = false;
         timerStartMs = currentMs;
         unsupportedOpcodes.clear();
+        questionActive = false;
+        questionInput = "";
         for (Sb3Project.Target target : project.targets) {
             target.reset();
         }
@@ -590,6 +656,7 @@ public final class Vm {
     }
 
     private boolean waiting(ThreadState thread) {
+        if (thread.waitingForAnswer) return true;
         if (Double.isNaN(thread.waitUntilMs)) return false;
         if (thread.waitStep == stepCounter) return true;
         if (currentMs + 1e-9 < thread.waitUntilMs) return true;
@@ -612,7 +679,7 @@ public final class Vm {
         long warpDeadline = 0;
         int warpOps = 0;
         int ops = 0;
-        while (!thread.stopped && !thread.stack.isEmpty()) {
+        while (!thread.stopped && !thread.waitingForAnswer && !thread.stack.isEmpty()) {
             Frame frame = thread.stack.peek();
             if (frame.warp) {
                 if (warpOps == 0) warpDeadline = System.nanoTime() + WARP_TIME_NANOS;
@@ -768,6 +835,30 @@ public final class Vm {
                 }
             }
             case "sound_stopallsounds" -> soundPlayer.stopAll();
+            case "sound_playfrom" -> {
+                // Gandi _playFrom：越界不播。libGDX Sound 无 seek，起点大于 0 时从头播放近似。
+                Sb3Project.Sound sound = target.sound(field(block, "SOUND_MENU", 0));
+                double seconds = num(input(thread, block, "SECONDS"));
+                long durationMs = sound == null ? -1 : sound.durationMs();
+                if (durationMs < 0 || seconds * 1000.0 < durationMs) {
+                    soundPlayer.playFrom(target, sound, seconds);
+                }
+            }
+            case "sensing_askandwait" -> {
+                String question = String.valueOf(input(thread, block, "QUESTION"));
+                if (answerListener == null) {
+                    // 无 UI 层（headless/打包运行）：无回答监听即立即返回，避免挂死。
+                    break;
+                }
+                questionText = question;
+                questionAsker = target;
+                questionInput = "";
+                questionActive = true;
+                thread.waitingForAnswer = true;
+                redrawRequested = true;
+                answerListener.onQuestion(question, target);
+                return true;
+            }
             case "sound_setvolumeto" -> {
                 target.volume = Math.max(0, Math.min(100, num(input(thread, block, "VOLUME"))));
             }
@@ -1266,6 +1357,13 @@ public final class Vm {
             case "control_create_clone_of_menu" -> field(block, "CLONE_OPTION", 0);
             case "sound_sounds_menu" -> field(block, "SOUND_MENU", 0);
             case "sound_volume" -> thread.target.volume;
+            case "sound_duration" -> {
+                Sb3Project.Sound sound = thread.target.sound(String.valueOf(input(thread, block, "SOUND_MENU")));
+                yield sound == null ? 0 : sound.durationMs() / 1000.0;
+            }
+            case "sound_isplaying" ->
+                soundPlayer.isPlaying(thread.target, String.valueOf(input(thread, block, "SOUND_MENU")));
+            case "sensing_answer" -> answer;
             case "sensing_keypressed" -> {
                 String key = String.valueOf(nested(thread, block, "KEY_OPTION", depth)).toLowerCase(Locale.ROOT);
                 yield key.equals("any") ? !keys.isEmpty() : keys.contains(key);

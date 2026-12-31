@@ -41,12 +41,15 @@ public final class ScratchApplication extends ApplicationAdapter {
 
     @Override
     public void create() {
-        renderer = new StageRenderer(project, vm.pen());
+        renderer = new StageRenderer(project, vm.pen(), vm);
+        vm.setAnswerListener((question, asker) -> { /* 提问状态由 Vm 维护，渲染层直接读取。 */ });
         System.err.println("OpenGL " + Gdx.gl.glGetString(GL20.GL_VENDOR) + " / "
             + Gdx.gl.glGetString(GL20.GL_RENDERER) + " / " + Gdx.gl.glGetString(GL20.GL_VERSION));
         Gdx.input.setInputProcessor(new InputAdapter() {
             @Override
             public boolean keyDown(int keycode) {
+                // 提问激活时键盘输入走文本框，不触发按键帽。
+                if (vm.questionActive()) return true;
                 String key = scratchKey(keycode);
                 if (key == null) return false;
                 if (!pressedKeys.containsValue(key)) vm.keyDown(key);
@@ -56,9 +59,23 @@ public final class ScratchApplication extends ApplicationAdapter {
 
             @Override
             public boolean keyUp(int keycode) {
+                if (vm.questionActive()) return true;
                 String key = pressedKeys.remove(keycode);
                 if (key == null) return false;
                 if (!pressedKeys.containsValue(key)) vm.keyUp(key);
+                return true;
+            }
+
+            @Override
+            public boolean keyTyped(char character) {
+                if (!vm.questionActive()) return false;
+                if (character == '\b') {
+                    vm.backspaceAnswer();
+                } else if (character == '\r' || character == '\n') {
+                    vm.submitAnswer();
+                } else if (!Character.isISOControl(character)) {
+                    vm.typeIntoAnswer(String.valueOf(character));
+                }
                 return true;
             }
 

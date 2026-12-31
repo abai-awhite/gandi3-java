@@ -49,6 +49,10 @@ public final class StageRenderer implements Disposable {
     private byte[] monitorRgba;
     /** 组合图形特效着色器；null 表示尚未创建（无 GL 上下文时不加载）。 */
     private com.badlogic.gdx.graphics.glutils.ShaderProgram effectsShader;
+    /** 提问层：null 表示无 Vm 引用（headless/工具链）不渲染提问框。 */
+    private final QuestionLayer questionLayer;
+    private Texture questionTexture;
+    private long questionRevision = -1;
     /** 帧内插值进度（0..1）；1 表示直接用当前值。由 ScratchApplication 按 FrameLoop 设置。 */
     private float interpolationAlpha = 1f;
 
@@ -61,8 +65,13 @@ public final class StageRenderer implements Disposable {
     }
 
     public StageRenderer(Sb3Project project, PenExtension pen) {
+        this(project, pen, null);
+    }
+
+    public StageRenderer(Sb3Project project, PenExtension pen, io.github.janedi.runtime.Vm vm) {
         this.project = project;
         this.pen = pen;
+        this.questionLayer = vm == null ? null : new QuestionLayer(vm);
         this.stageWidth = project.stageWidth;
         this.stageHeight = project.stageHeight;
         this.viewport = new FitViewport(stageWidth, stageHeight);
@@ -121,6 +130,7 @@ public final class StageRenderer implements Disposable {
             ScreenUtils.clear(1, 1, 1, 1);
             updatePenTexture();
             updateMonitorTexture();
+            updateQuestionTexture();
             batch.setProjectionMatrix(viewport.getCamera().combined);
             batch.begin();
             try {
@@ -132,6 +142,7 @@ public final class StageRenderer implements Disposable {
                     if (!target.isStage) draw(target);
                 }
                 if (monitorTexture != null) batch.draw(monitorTexture, 0, 0, stageWidth, stageHeight);
+                if (questionTexture != null) batch.draw(questionTexture, 0, 0, stageWidth, stageHeight);
             } finally {
                 batch.end();
             }
@@ -208,6 +219,42 @@ public final class StageRenderer implements Disposable {
                 monitorTexture.draw(pixels, 0, 0);
             }
             monitorRevision = monitorLayer.revision();
+        } finally {
+            pixels.dispose();
+        }
+    }
+
+    /** 提问层纹理：无 Vm 引用或提问未激活时清空纹理。 */
+    private void updateQuestionTexture() {
+        if (questionLayer == null) return;
+        double scale = pen != null ? pen.rasterScale() : 1.0;
+        BufferedImage image = questionLayer.render(stageWidth, stageHeight, scale);
+        int width = image.getWidth();
+        int height = image.getHeight();
+        if (questionLayer.revision() == questionRevision && questionTexture != null) return;
+        byte[] rgba = new byte[width * height * 4];
+        int[] argb = new int[width * height];
+        image.getRGB(0, 0, width, height, argb, 0, width);
+        for (int index = 0; index < argb.length; index++) {
+            int argbPixel = argb[index];
+            int offset = index * 4;
+            rgba[offset] = (byte) (argbPixel >>> 16);
+            rgba[offset + 1] = (byte) (argbPixel >>> 8);
+            rgba[offset + 2] = (byte) argbPixel;
+            rgba[offset + 3] = (byte) (argbPixel >>> 24);
+        }
+        Pixmap pixels = new Pixmap(width, height, Pixmap.Format.RGBA8888);
+        try {
+            pixels.getPixels().put(rgba).flip();
+            if (questionTexture == null || questionTexture.getWidth() != width
+                || questionTexture.getHeight() != height) {
+                if (questionTexture != null) questionTexture.dispose();
+                questionTexture = new Texture(pixels);
+                questionTexture.setFilter(Texture.TextureFilter.Linear, Texture.TextureFilter.Linear);
+            } else {
+                questionTexture.draw(pixels, 0, 0);
+            }
+            questionRevision = questionLayer.revision();
         } finally {
             pixels.dispose();
         }
@@ -393,6 +440,8 @@ public final class StageRenderer implements Disposable {
             if (effectsShader == null) effectsShader = createEffectsShader();
             if (effectsShader != null) {
                 if (batch.getShader() != effectsShader) batch.setShader(effectsShader);
+                // SpriteBatch 在 flush 时才绑定 uniform：上一个特效角色的批次先生效，再写入新 uniform。
+                batch.flush();
                 effectsShader.setUniformf("u_size", width, height);
                 effectsShader.setUniformf("u_mosaic", (float) state.mosaic());
                 effectsShader.setUniformf("u_pixelate", (float) state.pixelate());
@@ -404,11 +453,12 @@ public final class StageRenderer implements Disposable {
                 batch.setColor(1f, 1f, 1f, 1f);
                 batch.draw(texture, centerX - originX, centerY - originY, originX, originY,
                     width, height, scaleX, scaleY, rotation, 0, 0, texture.getWidth(), texture.getHeight(), false, false);
-                batch.setShader(null);
-                batch.setColor(1f, 1f, 1f, 1f);
+                // 保持特效 shader 挂载：连续特效角色只做 flush，不再来回 setShader；
+                // 下一个无特效绘制会切回默认管线。
                 return;
             }
         }
+        if (batch.getShader() != null) batch.setShader(null);
         batch.setColor(1f, 1f, 1f, (float) (1 - state.ghost() / 100.0));
         batch.draw(texture, centerX - originX, centerY - originY, originX, originY,
             width, height, scaleX, scaleY, rotation, 0, 0, texture.getWidth(), texture.getHeight(), false, false);
@@ -608,6 +658,7 @@ public final class StageRenderer implements Disposable {
         tileTextures.clear();
         if (penTexture != null) penTexture.dispose();
         if (monitorTexture != null) monitorTexture.dispose();
+        if (questionTexture != null) questionTexture.dispose();
         if (effectsShader != null) effectsShader.dispose();
         batch.dispose();
     }

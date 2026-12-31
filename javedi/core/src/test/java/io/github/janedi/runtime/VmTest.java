@@ -1166,6 +1166,84 @@ class VmTest {
         assertTrue(vm.unsupportedOpcodes.isEmpty());
     }
 
+    @Test void askAndWaitSuspendsUntilSubmittedAnswer() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"ask"},
+            "ask":{"opcode":"sensing_askandwait","next":"save","inputs":{"QUESTION":[1,[10,"名字?"]]}},
+            "save":{"opcode":"data_setvariableto","next":null,
+                    "inputs":{"VALUE":[2,"ans"]},"fields":{"VARIABLE":["r","rid"]}},
+            "ans":{"opcode":"sensing_answer"}
+          },
+          "variables":{"rid":["r",""]}}]}
+        """));
+        Vm vm = new Vm(project);
+        java.util.List<String> asked = new java.util.ArrayList<>();
+        vm.setAnswerListener((question, asker) -> asked.add(question));
+        vm.greenFlag();
+        var sprite = project.targets.get(0);
+        vm.step(0);
+        assertTrue(vm.questionActive(), "提问激活后脚本挂起");
+        assertEquals(1, asked.size());
+        assertEquals("名字?", asked.get(0));
+        assertTrue(vm.questionAsker() == sprite);
+        vm.typeIntoAnswer("javedi");
+        vm.submitAnswer();
+        assertFalse(vm.questionActive());
+        // 本步内提交后挂起线程在下一轮继续执行 save。
+        vm.step(0);
+        assertEquals("javedi", vm.answer());
+        assertEquals("javedi", sprite.variables.get("rid").value);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void askAndWaitReturnsImmediatelyWithoutListener() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"ask"},
+            "ask":{"opcode":"sensing_askandwait","next":"hide","inputs":{"QUESTION":[1,[10,"在吗?"]]}},
+            "hide":{"opcode":"looks_hide"}
+          }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertFalse(vm.questionActive(), "无监听器时不挂起");
+        assertFalse(project.targets.get(0).visible, "askAndWait 立即返回后继续执行");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void soundEnhancementsReportDurationAndPlayState() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "sounds":[{"name":"meow","assetId":"meow","md5ext":"meow.wav","dataFormat":"wav",
+                     "rate":22050,"sampleCount":44100}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"from"},
+            "from":{"opcode":"sound_playfrom","next":"check","inputs":{"SOUND_MENU":[1,"menu"],"SECONDS":[1,[4,"0.5"]]}},
+            "menu":{"opcode":"sound_sounds_menu","fields":{"SOUND_MENU":["meow",null]}},
+            "check":{"opcode":"data_setvariableto","next":null,
+                     "inputs":{"VALUE":[2,"dur"]},"fields":{"VARIABLE":["r","rid"]}},
+            "dur":{"opcode":"sound_duration","inputs":{"SOUND_MENU":[1,"menu"]}}
+          },
+          "variables":{"rid":["r",""]}}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(0);
+        assertEquals(2.0, ((Number) sprite.variables.get("rid").value).doubleValue(), 0.001,
+            "sound_duration = 采样数/采样率");
+        assertFalse(vm.soundPlayer.isPlaying(sprite, "meow"), "headless 无音频时无播放状态");
+        assertFalse(vm.soundPlayer.isPlaying(sprite, "_all_"));
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
     @Test void rejectsInvalidPackages() throws Exception {
         assertThrows(IOException.class, () -> Sb3Project.load(new byte[]{1,2,3}));
         assertThrows(IOException.class, () -> Sb3Project.load(zip("{")));

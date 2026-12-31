@@ -18,6 +18,11 @@ public final class SoundPlayer {
         System.getProperty("java.io.tmpdir"), "javedi-sound-cache");
     private final Map<String, Sound> cache = new HashMap<>();
     private final Map<String, Path> files = new HashMap<>();
+    /** 播放状态：target → 正在播的（声音 md5，按元数据时长估算的截止时刻）。 */
+    private final Map<Sb3Project.Target, java.util.List<Playing>> playing =
+        new java.util.IdentityHashMap<>();
+
+    private record Playing(String md5ext, long untilMs) { }
 
     /** 播放并返回时长（毫秒，来自声音元数据）；失败返回 -1。 */
     public long play(Sb3Project.Target target, Sb3Project.Sound sound) {
@@ -27,7 +32,36 @@ public final class SoundPlayer {
         float volume = Double.isFinite(target.volume)
             ? (float) Math.max(0, Math.min(100, target.volume)) / 100f : 1f;
         gdx.play(volume);
-        return sound.durationMs();
+        long durationMs = sound.durationMs();
+        if (durationMs > 0) {
+            playing.computeIfAbsent(target, key -> new java.util.ArrayList<>())
+                .add(new Playing(sound.md5ext, System.currentTimeMillis() + durationMs));
+        }
+        return durationMs;
+    }
+
+    /** 对齐 Gandi _playFrom：起点越界不播；libGDX Sound 无 seek，非零起点从头播放近似。 */
+    public long playFrom(Sb3Project.Target target, Sb3Project.Sound sound, double seconds) {
+        if (sound == null || !audioAvailable()) return -1;
+        long durationMs = sound.durationMs();
+        if (durationMs > 0 && seconds >= durationMs / 1000.0) return -1;
+        return play(target, sound);
+    }
+
+    /** 对齐 Gandi _isPlaying：该角色某个声音（或 _all_ 任意声音）正在出声。 */
+    public boolean isPlaying(Sb3Project.Target target, String name) {
+        java.util.List<Playing> active = playing.get(target);
+        if (active == null) return false;
+        long now = System.currentTimeMillis();
+        active.removeIf(item -> item.untilMs() < now);
+        if (active.isEmpty()) return false;
+        if ("_all_".equals(name)) return true;
+        Sb3Project.Sound sound = target.sound(name);
+        String md5 = sound == null ? name : sound.md5ext;
+        for (Playing item : active) {
+            if (item.md5ext().equals(md5)) return true;
+        }
+        return false;
     }
 
     public void stopAll() {
@@ -35,6 +69,7 @@ public final class SoundPlayer {
         for (Sound sound : cache.values()) {
             sound.stop();
         }
+        playing.clear();
     }
 
     private boolean audioAvailable() {
