@@ -1244,6 +1244,61 @@ class VmTest {
         assertTrue(vm.unsupportedOpcodes.isEmpty());
     }
 
+    @Test void bubblesAndSensingUtilitiesWork() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"say"},
+            "say":{"opcode":"looks_sayforsecs","next":"clear",
+                   "inputs":{"MESSAGE":[1,[10,"你好"]],"SECS":[1,[4,"0.5"]]}},
+            "clear":{"opcode":"looks_say","next":"point",
+                     "inputs":{"MESSAGE":[1,[10,""]]}},
+            "point":{"opcode":"motion_pointtowards","next":"think",
+                     "inputs":{"TOWARDS":[1,"menu"]}},
+            "menu":{"opcode":"motion_pointtowards_menu","fields":{"TOWARDS":["_mouse_",null]}},
+            "think":{"opcode":"looks_think","next":"check","inputs":{"MESSAGE":[1,[10,"嗯…"]]}},
+            "check":{"opcode":"data_setvariableto","next":null,
+                     "inputs":{"VALUE":[2,"day"]},"fields":{"VARIABLE":["r","rid"]}},
+            "day":{"opcode":"sensing_dayssince2000"}
+          },
+          "variables":{"rid":["r",""]}}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(0);
+        assertTrue("你好".equals(sprite.sayText) && !sprite.sayThink, "sayforsecs 显示说话气泡");
+        vm.step(0.5f);
+        vm.step(0.5f);
+        double days = ((Number) sprite.variables.get("rid").value).doubleValue();
+        assertTrue(days > 9000 && days < 20000, "dayssince2000 返回 2000 年至今的天数: " + days);
+        vm.step(0);
+        assertEquals("嗯…", sprite.sayText);
+        assertTrue(sprite.sayThink, "think 使用思考样式");
+        assertTrue(sprite.direction >= -180 && sprite.direction <= 180, "pointtowards _random_ 方向在范围内");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void colorSensingFallsBackToFalseWithoutProbe() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "variables":{"rid":["r",""]},
+          "blocks":{"hat":{"opcode":"event_whenflagclicked","next":"check"},
+            "check":{"opcode":"data_setvariableto","next":null,
+                     "inputs":{"VALUE":[2,"touch"]},"fields":{"VARIABLE":["r","rid"]}},
+            "touch":{"opcode":"sensing_touchingcolor","inputs":{"COLOR":[1,[9,"#ff0000"]]}}}
+          }]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        assertFalse((Boolean) project.targets.get(0).variables.get("rid").value,
+            "headless 无帧缓冲探针时颜色碰撞恒 false");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
     @Test void rejectsInvalidPackages() throws Exception {
         assertThrows(IOException.class, () -> Sb3Project.load(new byte[]{1,2,3}));
         assertThrows(IOException.class, () -> Sb3Project.load(zip("{")));

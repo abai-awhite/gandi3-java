@@ -32,11 +32,26 @@ final class ScratchGeometry {
     private final Map<String, BufferedImage> costumes = new HashMap<>();
     private final Set<String> unavailable = new HashSet<>();
     private final IdentityHashMap<Sb3Project.Target, Mask> masks = new IdentityHashMap<>();
+    /** 舞台像素探针：画布矩形起点+宽高 → ARGB 行优先；null（headless）时颜色碰撞恒 false。 */
+    private RectProbe probe;
+
+    /** 渲染层注入的帧缓冲读取接口。 */
+    public interface RectProbe {
+        int[] rect(int minX, int minY, int width, int height);
+    }
 
     ScratchGeometry(Sb3Project project) {
         this.project = project;
         this.width = project.stageWidth;
         this.height = project.stageHeight;
+    }
+
+    void setProbe(RectProbe probe) {
+        this.probe = probe;
+    }
+
+    private int[] probeRect(int minX, int minY, int width, int height) {
+        return probe == null ? null : probe.rect(minX, minY, width, height);
     }
 
     boolean touching(Sb3Project.Target first, Sb3Project.Target second) {
@@ -84,6 +99,52 @@ final class ScratchGeometry {
         Mask mask = mask(target);
         if (!mask.hasBounds) return null;
         return new double[]{mask.left, mask.right, mask.top, mask.bottom};
+    }
+
+    /**
+     * 对齐 Gandi isTouchingColor：遍历角色非透明像素（掩膜），按画布坐标查询舞台像素。
+     * probe 不可用（headless）时恒 false；bitmapResolution 换算在掩膜内已完成。
+     */
+    public boolean touchingColor(Sb3Project.Target target, int color) {
+        Mask mask = mask(target);
+        if (!mask.hasMask || mask.maxX <= mask.minX || mask.maxY <= mask.minY) return false;
+        int[] stage = probeRect(mask.minX, mask.minY, mask.maxX - mask.minX, mask.maxY - mask.minY);
+        if (stage == null) return false;
+        int width = mask.maxX - mask.minX;
+        for (int y = mask.minY; y < mask.maxY; y++) {
+            for (int x = mask.minX; x < mask.maxX; x++) {
+                if ((mask.pixels[(y - mask.minY) * width + (x - mask.minX)] >>> 24) == 0) continue;
+                int stagePixel = stage[(y - mask.minY) * width + (x - mask.minX)];
+                if (fuzzyColorMatch(stagePixel, color)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** 对齐 Gandi colorIsTouchingColor：角色像素色与舞台同位置色分别匹配目标色与遮罩色。 */
+    public boolean colorIsTouchingColor(Sb3Project.Target target, int color, int maskColor) {
+        Mask mask = mask(target);
+        if (!mask.hasMask || mask.maxX <= mask.minX || mask.maxY <= mask.minY) return false;
+        int[] stage = probeRect(mask.minX, mask.minY, mask.maxX - mask.minX, mask.maxY - mask.minY);
+        if (stage == null) return false;
+        int width = mask.maxX - mask.minX;
+        for (int y = mask.minY; y < mask.maxY; y++) {
+            for (int x = mask.minX; x < mask.maxX; x++) {
+                int spritePixel = mask.pixels[(y - mask.minY) * width + (x - mask.minX)];
+                if ((spritePixel >>> 24) == 0) continue;
+                int stagePixel = stage[(y - mask.minY) * width + (x - mask.minX)];
+                if ((stagePixel >>> 24) == 0) continue;
+                if (fuzzyColorMatch(spritePixel, color) && fuzzyColorMatch(stagePixel, maskColor)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** 每通道高 5 位近似匹配（抗锯齿边缘友好，语义与 Scratch 的 RGB 匹配一致）。 */
+    private static boolean fuzzyColorMatch(int argb, int target) {
+        return (argb & 0x00F8F8F8) == (target & 0x00F8F8F8);
     }
 
     /** 克隆删除时注销该目标的掩膜缓存。 */

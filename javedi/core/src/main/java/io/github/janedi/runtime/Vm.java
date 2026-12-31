@@ -66,6 +66,11 @@ public final class Vm {
     /** 音频设备：headless 环境降级为 no-op。 */
     final SoundPlayer soundPlayer;
 
+    /** 颜色碰撞的舞台像素探针（渲染层注入；headless 为 null 时颜色碰撞恒 false）。 */
+    public void setColorProbe(ScratchGeometry.RectProbe probe) {
+        geometry.setProbe(probe);
+    }
+
     /** 最近一次回答（sensing_answer）。 */
     private String answer = "";
     /** 当前提问状态：questionActive 为 true 时等待 UI 提交。 */
@@ -866,6 +871,51 @@ public final class Vm {
                 target.volume = Math.max(0, Math.min(100, target.volume + num(input(thread, block, "VOLUME"))));
             }
             case "motion_ifonedgebounce" -> ifOnEdgeBounce(target);
+            case "motion_pointtowards" -> {
+                String destination = String.valueOf(input(thread, block, "TOWARDS"));
+                double targetX;
+                double targetY;
+                if ("_mouse_".equals(destination)) {
+                    targetX = mouseX;
+                    targetY = mouseY;
+                } else if ("_random_".equals(destination)) {
+                    target.direction = direction(Math.round(random.nextDouble() * 360) - 180);
+                    if (target.visible) redrawRequested = true;
+                    break;
+                } else {
+                    Sb3Project.Target other = findNamedTarget(destination);
+                    if (other == null) break;
+                    targetX = other.x;
+                    targetY = other.y;
+                }
+                double dx = targetX - target.x;
+                double dy = targetY - target.y;
+                target.direction = direction(90 - Math.toDegrees(Math.atan2(dy, dx)));
+                if (target.visible) redrawRequested = true;
+            }
+            case "looks_say", "looks_think" -> {
+                String text = String.valueOf(input(thread, block, "MESSAGE"));
+                setBubble(target, text.isEmpty() ? null : text, opcode.startsWith("looks_think"));
+            }
+            case "looks_sayforsecs", "looks_thinkforsecs" -> {
+                Frame frame = thread.stack.peek();
+                @SuppressWarnings("unchecked")
+                Map<String, Object> state = (Map<String, Object>) frame.scratch(frame.current);
+                if (state == null) {
+                    String text = String.valueOf(input(thread, block, "MESSAGE"));
+                    setBubble(target, text.isEmpty() ? null : text, opcode.startsWith("looks_think"));
+                    scheduleWait(thread, num(input(thread, block, "SECS")));
+                    state = new HashMap<>();
+                    state.put("bubble", Boolean.TRUE);
+                    frame.scratch(frame.current, state);
+                    if (!target.isStage && target.visible) redrawRequested = true;
+                    return true;
+                }
+                // 时长走完：清气泡再继续（Gandi sayforsecs 的收尾）。
+                setBubble(target, null, false);
+                frame.scratch(frame.current, null);
+                if (!target.isStage && target.visible) redrawRequested = true;
+            }
             // 边沿 hat 谓词（Gandi 老路：执行 hat 块取布尔返回值）；只由 pollEdgeHats 的探针线程调用。
             case "event_whengreaterthan" -> {
                 // Gandi hatGreaterThanPredicate：仅支持计时器；响度无音频引擎恒为 false。
@@ -1216,6 +1266,32 @@ public final class Vm {
         }
     }
 
+    /** 对齐 Gandi formatBubble：空文本清除气泡，think 用思考样式。 */
+    private void setBubble(Sb3Project.Target target, String text, boolean think) {
+        if (target.sayText == null && text == null && target.sayThink == think) return;
+        target.sayText = text;
+        target.sayThink = think;
+        redrawRequested = true;
+    }
+
+    /** 对齐 Gandi Cast.toRgbColorList：输入转 ARGB（alpha 恒 0xFF）。 */
+    private static int colorArgb(Object input) {
+        double value = num(input);
+        if (Double.isNaN(value)) value = 0;
+        long raw = (long) value;
+        return 0xFF000000 | ((int) (raw >>> 16) & 0xFF) << 16 | ((int) (raw >>> 8) & 0xFF) << 8 | (int) (raw & 0xFF);
+    }
+
+    /** 对齐 Gandi isTouchingColor：角色像素遮挡区域内的舞台像素匹配目标色（无快照源时 false）。 */
+    private boolean touchingColor(Sb3Project.Target target, int color) {
+        return geometry.touchingColor(target, color);
+    }
+
+    /** 对齐 Gandi colorIsTouchingColor：角色像素色匹配 color 且同位置舞台色匹配遮罩色。 */
+    private boolean colorIsTouching(Sb3Project.Target target, int color, int mask) {
+        return geometry.colorIsTouchingColor(target, color, mask);
+    }
+
     private Sb3Project.Target stage() {
         for (Sb3Project.Target target : project.targets) {
             if (target.isStage) return target;
@@ -1355,6 +1431,7 @@ public final class Vm {
                 thread.stack.peek().parameters.getOrDefault(field(block, "VALUE", 0), 0);
             case "sensing_keyoptions" -> field(block, "KEY_OPTION", 0);
             case "control_create_clone_of_menu" -> field(block, "CLONE_OPTION", 0);
+            case "motion_pointtowards_menu" -> field(block, "TOWARDS", 0);
             case "sound_sounds_menu" -> field(block, "SOUND_MENU", 0);
             case "sound_volume" -> thread.target.volume;
             case "sound_duration" -> {
@@ -1364,6 +1441,35 @@ public final class Vm {
             case "sound_isplaying" ->
                 soundPlayer.isPlaying(thread.target, String.valueOf(input(thread, block, "SOUND_MENU")));
             case "sensing_answer" -> answer;
+            case "sensing_current" -> {
+                // 对齐 Gandi current：本地时间，DAYOFWEEK 走 ISO（周日为 7）。
+                String menu = field(block, "CURRENTMENU", 0).toLowerCase(Locale.ROOT);
+                java.time.ZonedDateTime now = java.time.ZonedDateTime.now();
+                yield switch (menu) {
+                    case "year" -> (double) now.getYear();
+                    case "month" -> (double) now.getMonthValue();
+                    case "date" -> (double) now.getDayOfMonth();
+                    case "dayofweek" -> (double) now.getDayOfWeek().getValue() == 7
+                        ? 7 : now.getDayOfWeek().getValue() + 1;
+                    case "hour" -> (double) now.getHour();
+                    case "minute" -> (double) now.getMinute();
+                    case "second" -> (double) now.getSecond();
+                    default -> 0.0;
+                };
+            }
+            case "sensing_dayssince2000" -> {
+                java.time.Duration since = java.time.Duration.between(
+                    java.time.LocalDate.of(2000, 1, 1).atStartOfDay(java.time.ZoneId.systemDefault()).toInstant(),
+                    java.time.Instant.now());
+                yield since.toMillis() / 86400000.0;
+            }
+            case "sensing_username" -> "";
+            case "sensing_loudness" -> -1.0;
+            case "sensing_mousebutton" -> mouseDown;
+            case "sensing_touchingcolor" -> touchingColor(thread.target, colorArgb(input(thread, block, "COLOR")));
+            case "sensing_coloristouching" ->
+                colorIsTouching(thread.target, colorArgb(input(thread, block, "COLOR")),
+                    colorArgb(input(thread, block, "COLOR2")));
             case "sensing_keypressed" -> {
                 String key = String.valueOf(nested(thread, block, "KEY_OPTION", depth)).toLowerCase(Locale.ROOT);
                 yield key.equals("any") ? !keys.isEmpty() : keys.contains(key);

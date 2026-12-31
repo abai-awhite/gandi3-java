@@ -53,6 +53,10 @@ public final class StageRenderer implements Disposable {
     private final QuestionLayer questionLayer;
     private Texture questionTexture;
     private long questionRevision = -1;
+    /** 说话/思考气泡层：null 表示无 Vm 引用。 */
+    private final SpeechLayer speechLayer;
+    private Texture speechTexture;
+    private long speechRevision = -1;
     /** 帧内插值进度（0..1）；1 表示直接用当前值。由 ScratchApplication 按 FrameLoop 设置。 */
     private float interpolationAlpha = 1f;
 
@@ -72,11 +76,50 @@ public final class StageRenderer implements Disposable {
         this.project = project;
         this.pen = pen;
         this.questionLayer = vm == null ? null : new QuestionLayer(vm);
+        this.speechLayer = vm == null ? null : new SpeechLayer(project);
+        if (vm != null) vm.setColorProbe(this::readStageRect);
         this.stageWidth = project.stageWidth;
         this.stageHeight = project.stageHeight;
         this.viewport = new FitViewport(stageWidth, stageHeight);
         this.monitorLayer = new MonitorLayer(project);
         resize(Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
+    }
+
+    /**
+     * 颜色碰撞的帧缓冲读取：画布矩形坐标 → 设备像素矩形 → ARGB 行优先。
+     * 读取与 libGDX Pixmap RGBA8888 打包对齐后转 ARGB（与角色掩膜同格式）。
+     */
+    private int[] readStageRect(int canvasMinX, int canvasMinY, int width, int height) {
+        if (width <= 0 || height <= 0 || width > stageWidth || height > stageHeight) return null;
+        double screenScale = viewport.getScreenWidth() / (double) stageWidth;
+        double dpr = Gdx.graphics.getWidth() > 0
+            ? Gdx.graphics.getBackBufferWidth() / (double) Math.max(1, Gdx.graphics.getWidth()) : 1.0;
+        double scale = screenScale * Math.max(1.0, dpr);
+        int x0 = HdpiUtils.toBackBufferX((int) Math.round(viewport.getScreenX() + canvasMinX * screenScale));
+        int y0 = HdpiUtils.toBackBufferY((int) Math.round(viewport.getScreenY() + canvasMinY * screenScale));
+        int w = Math.max(1, (int) Math.round(width * scale));
+        int h = Math.max(1, (int) Math.round(height * scale));
+        try {
+            com.badlogic.gdx.graphics.Pixmap pm =
+                com.badlogic.gdx.graphics.Pixmap.createFromFrameBuffer(x0, y0, w, h);
+            int[] out = new int[width * height];
+            for (int cy = 0; cy < height; cy++) {
+                for (int cx = 0; cx < width; cx++) {
+                    int px = (int) Math.min(w - 1, Math.round(cx * scale));
+                    int py = (int) Math.min(h - 1, Math.round(cy * scale));
+                    int rgba = pm.getPixel(px, py);
+                    int a = rgba & 0xFF;
+                    int b = (rgba >>> 8) & 0xFF;
+                    int g = (rgba >>> 16) & 0xFF;
+                    int r = (rgba >>> 24) & 0xFF;
+                    out[cy * width + cx] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+            pm.dispose();
+            return out;
+        } catch (Throwable error) {
+            return null;
+        }
     }
 
     public void resize(int width, int height) {
@@ -131,6 +174,7 @@ public final class StageRenderer implements Disposable {
             updatePenTexture();
             updateMonitorTexture();
             updateQuestionTexture();
+            updateSpeechTexture();
             batch.setProjectionMatrix(viewport.getCamera().combined);
             batch.begin();
             try {
@@ -141,6 +185,7 @@ public final class StageRenderer implements Disposable {
                 for (Target target : drawOrder) {
                     if (!target.isStage) draw(target);
                 }
+                if (speechTexture != null) batch.draw(speechTexture, 0, 0, stageWidth, stageHeight);
                 if (monitorTexture != null) batch.draw(monitorTexture, 0, 0, stageWidth, stageHeight);
                 if (questionTexture != null) batch.draw(questionTexture, 0, 0, stageWidth, stageHeight);
             } finally {
@@ -255,6 +300,42 @@ public final class StageRenderer implements Disposable {
                 questionTexture.draw(pixels, 0, 0);
             }
             questionRevision = questionLayer.revision();
+        } finally {
+            pixels.dispose();
+        }
+    }
+
+    /** 说话/思考气泡纹理：无 Vm 引用或无气泡时为空图像。 */
+    private void updateSpeechTexture() {
+        if (speechLayer == null) return;
+        double scale = pen != null ? pen.rasterScale() : 1.0;
+        BufferedImage image = speechLayer.render(stageWidth, stageHeight, scale);
+        int width = image.getWidth();
+        int height = image.getHeight();
+        if (speechLayer.revision() == speechRevision && speechTexture != null) return;
+        byte[] rgba = new byte[width * height * 4];
+        int[] argb = new int[width * height];
+        image.getRGB(0, 0, width, height, argb, 0, width);
+        for (int index = 0; index < argb.length; index++) {
+            int argbPixel = argb[index];
+            int offset = index * 4;
+            rgba[offset] = (byte) (argbPixel >>> 16);
+            rgba[offset + 1] = (byte) (argbPixel >>> 8);
+            rgba[offset + 2] = (byte) argbPixel;
+            rgba[offset + 3] = (byte) (argbPixel >>> 24);
+        }
+        Pixmap pixels = new Pixmap(width, height, Pixmap.Format.RGBA8888);
+        try {
+            pixels.getPixels().put(rgba).flip();
+            if (speechTexture == null || speechTexture.getWidth() != width
+                || speechTexture.getHeight() != height) {
+                if (speechTexture != null) speechTexture.dispose();
+                speechTexture = new Texture(pixels);
+                speechTexture.setFilter(Texture.TextureFilter.Linear, Texture.TextureFilter.Linear);
+            } else {
+                speechTexture.draw(pixels, 0, 0);
+            }
+            speechRevision = speechLayer.revision();
         } finally {
             pixels.dispose();
         }
@@ -659,6 +740,7 @@ public final class StageRenderer implements Disposable {
         if (penTexture != null) penTexture.dispose();
         if (monitorTexture != null) monitorTexture.dispose();
         if (questionTexture != null) questionTexture.dispose();
+        if (speechTexture != null) speechTexture.dispose();
         if (effectsShader != null) effectsShader.dispose();
         batch.dispose();
     }

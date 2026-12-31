@@ -529,6 +529,9 @@ public final class Sb3Project {
         public double ghost;
         public int currentCostume;
         public int layerOrder;
+        /** 运行时说话/思考气泡；null 表示无气泡（looks_say* 设置，绿旗清空）。 */
+        public String sayText;
+        public boolean sayThink;
         /** tw-interpolate 步初快照：渲染层按（快照 → 当前值）× 帧内进度插值；仅运行时使用。 */
         public double prevX;
         public double prevY;
@@ -682,6 +685,8 @@ public final class Sb3Project {
             this.ghost = 0;
             currentCostume = initialCostume;
             layerOrder = initialLayerOrder;
+            sayText = null;
+            sayThink = false;
             for (Variable variable : variables.values()) {
                 variable.value = variable.initial;
             }
