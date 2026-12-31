@@ -28,6 +28,8 @@ public final class CoreBlocksExtension {
         registry.command("motion_setrotationstyle", CoreBlocksExtension::setRotationStyle);
         registry.command("sensing_setdragmode", CoreBlocksExtension::setDragMode);
         registry.command("looks_gotofrontback", CoreBlocksExtension::goToFrontBack);
+        registry.command("looks_goforwardbackwardlayers", CoreBlocksExtension::goForwardBackwardLayers);
+        registry.command("looks_gotolayer", CoreBlocksExtension::goToLayer);
         registry.command("looks_seteffectto", this::setEffect);
         registry.command("looks_changeeffectby", this::changeEffect);
         registry.command("looks_cleargraphiceffects", this::clearEffects);
@@ -157,6 +159,49 @@ public final class CoreBlocksExtension {
         } else {
             sprites.add(0, target);
         }
+        for (int i = 0; i < sprites.size(); i++) {
+            sprites.get(i).layerOrder = i + 1;
+        }
+    }
+
+    /** 对齐 Gandi goForwardBackwardLayers：前后移动指定层数，clamp 到 1..角色数。 */
+    private static void goForwardBackwardLayers(BlockRegistry.Context context) {
+        Sb3Project.Target target = context.target();
+        if (target.isStage) return;
+        double delta = context.number("NUM");
+        goToLayerIndex(context.project(), target,
+            "forward".equals(context.text("FORWARD_BACKWARD")) ? target.layerOrder + delta : target.layerOrder - delta);
+    }
+
+    /** 对齐 Gandi goToLayer：front/back/编号。 */
+    private static void goToLayer(BlockRegistry.Context context) {
+        Sb3Project.Target target = context.target();
+        if (target.isStage) return;
+        String request = context.text("LAYER_NAME");
+        switch (request) {
+            case "front" -> goToLayerIndex(context.project(), target, Double.POSITIVE_INFINITY);
+            case "back" -> goToLayerIndex(context.project(), target, Double.NEGATIVE_INFINITY);
+            default -> goToLayerIndex(context.project(), target, JavaScriptValue.number(request));
+        }
+    }
+
+    private static void goToLayerIndex(Sb3Project project, Sb3Project.Target target, double layerIndex) {
+        List<Sb3Project.Target> sprites = new ArrayList<>();
+        for (Sb3Project.Target candidate : project.targets) {
+            if (!candidate.isStage) sprites.add(candidate);
+        }
+        sprites.sort(Comparator.comparingInt(candidate -> candidate.layerOrder));
+        sprites.remove(target);
+        int index;
+        if (layerIndex == Double.POSITIVE_INFINITY) {
+            index = sprites.size();
+        } else if (layerIndex == Double.NEGATIVE_INFINITY) {
+            index = 0;
+        } else {
+            index = (int) Math.round(layerIndex) - 1;
+        }
+        index = Math.max(0, Math.min(index, sprites.size()));
+        sprites.add(index, target);
         for (int i = 0; i < sprites.size(); i++) {
             sprites.get(i).layerOrder = i + 1;
         }

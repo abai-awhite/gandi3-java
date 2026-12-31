@@ -264,7 +264,8 @@ public final class Sb3Project {
         public final String opcode;
         public final String variableName;
         public final String spriteName;
-        public final boolean visible;
+        /** 初始值来自项目文件；运行时 show/hide 变量、列表积木可切换。 */
+        public boolean visible;
         public final double x;
         public final double y;
         public final double sliderMin;

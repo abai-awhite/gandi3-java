@@ -60,6 +60,9 @@ public final class Vm {
     private boolean mouseDragged;
     /** 对齐 Gandi interpolationEnabled：开启时每逻辑步开始先拍帧初快照供渲染层插值。 */
     private boolean interpolationEnabled;
+    /** 边沿 hat 的旧条件值缓存（target → 块 id → 上一帧条件值），对齐 _edgeActivatedHatValues。 */
+    private final java.util.IdentityHashMap<Sb3Project.Target, HashMap<String, Boolean>> edgeValues =
+        new java.util.IdentityHashMap<>();
     /** 当前存活克隆数，对齐 Gandi MAX_CLONES = 300。 */
     private int cloneCount;
 
@@ -186,6 +189,106 @@ public final class Vm {
             target.prevPixelate = target.pixelate;
             target.prevMosaic = target.mosaic;
         }
+    }
+
+    private static final String[] EDGE_HATS = {
+        "event_whengreaterthan", "event_whentrue", "event_whentouchingobject"
+    };
+
+    /** 对齐 Gandi _step 的边沿 hat 轮询：条件由假变真的那一帧启动脚本（单线程帽不重启旧线程）。 */
+    private void pollEdgeHats() {
+        for (Sb3Project.Target target : project.targets) {
+            for (Map.Entry<String, JsonValue> entry : target.blocks.entrySet()) {
+                JsonValue block = entry.getValue();
+                String opcode = block.getString("opcode", "");
+                boolean edge = opcode.equals("event_whengreaterthan") || opcode.equals("event_whentrue")
+                    || opcode.equals("event_whentouchingobject");
+                if (!edge || block.getString("next", null) == null) continue;
+                if (hasLiveThread(target, opcode)) continue;
+                boolean value;
+                try {
+                    ThreadState probe = new ThreadState(target, null, opcode);
+                    evaluationBudget = 1000;
+                    value = execute(probe, block);
+                } catch (RuntimeException exception) {
+                    value = false;
+                }
+                Map<String, Boolean> values = edgeValues.computeIfAbsent(target, key -> new HashMap<>());
+                Boolean hasOld = values.put(entry.getKey(), value);
+                // Gandi：有旧值时假→真触发；无旧值时真即触发。
+                if (hasOld != null ? !hasOld && value : value) {
+                    startHats(opcode, null, target, false);
+                }
+            }
+        }
+    }
+
+    private boolean hasLiveThread(Sb3Project.Target target, String opcode) {
+        for (ThreadState thread : threads) {
+            if (thread.target == target && opcode.equals(thread.hatOpcode)
+                && !thread.stopped && thread.status != ThreadStatus.DONE && !thread.stack.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 对齐 Gandi motion._ifOnEdgeBounce + _bounceOffEdge：量包围盒找最近边，翻转方向并拉回舞台。 */
+    private void ifOnEdgeBounce(Sb3Project.Target target) {
+        if (target.isStage || target.costumes.isEmpty()) return;
+        double[] bounds = geometry.bounds(target);
+        if (bounds == null) return;
+        double left = bounds[0];
+        double right = bounds[1];
+        double top = bounds[2];
+        double bottom = bounds[3];
+        double distLeft = Math.max(0, stageWidth() / 2.0 + left);
+        double distTop = Math.max(0, stageHeight() / 2.0 - top);
+        double distRight = Math.max(0, stageWidth() / 2.0 - right);
+        double distBottom = Math.max(0, stageHeight() / 2.0 + bottom);
+        String edge = null;
+        double min = Double.POSITIVE_INFINITY;
+        if (distLeft < min) { min = distLeft; edge = "left"; }
+        if (distTop < min) { min = distTop; edge = "top"; }
+        if (distRight < min) { min = distRight; edge = "right"; }
+        if (distBottom < min) { min = distBottom; edge = "bottom"; }
+        if (min > 0) return;
+        double radians = Math.toRadians(90 - target.direction);
+        double dx = Math.cos(radians);
+        double dy = -Math.sin(radians);
+        switch (edge) {
+            case "left" -> dx = Math.max(0.2, Math.abs(dx));
+            case "top" -> dy = Math.max(0.2, Math.abs(dy));
+            case "right" -> dx = -Math.max(0.2, Math.abs(dx));
+            case "bottom" -> dy = -Math.max(0.2, Math.abs(dy));
+        }
+        target.direction = direction(Math.toDegrees(Math.atan2(dy, dx)) + 90);
+        if (target.visible) redrawRequested = true;
+        // keepInFence：按反弹后的新方向重新量包围盒，把角色拉回舞台内。
+        double[] fenced = geometry.bounds(target);
+        if (fenced == null) return;
+        double newLeft = fenced[0];
+        double newRight = fenced[1];
+        double newTop = fenced[2];
+        double newBottom = fenced[3];
+        if (newLeft < -stageWidth() / 2.0) {
+            target.x += -stageWidth() / 2.0 - newLeft;
+        } else if (newRight > stageWidth() / 2.0) {
+            target.x += stageWidth() / 2.0 - newRight;
+        }
+        if (newTop > stageHeight() / 2.0) {
+            target.y += stageHeight() / 2.0 - newTop;
+        } else if (newBottom < -stageHeight() / 2.0) {
+            target.y += -stageHeight() / 2.0 - newBottom;
+        }
+    }
+
+    private float stageWidth() {
+        return project.stageWidth;
+    }
+
+    private float stageHeight() {
+        return project.stageHeight;
     }
 
     public double currentStepSeconds() {
@@ -349,6 +452,7 @@ public final class Vm {
             if (thread.target == clone) thread.stopped = true;
         }
         project.targets.remove(clone);
+        edgeValues.remove(clone);
         pen.dispose(clone);
         geometry.remove(clone);
         collisionShapes.remove(clone);
@@ -427,6 +531,7 @@ public final class Vm {
         stepCounter++;
         redrawRequested = false;
         if (interpolationEnabled) snapshotInterpolation();
+        pollEdgeHats();
         for (ThreadState thread : threads) {
             if (thread.status == ThreadStatus.YIELD_TICK) {
                 thread.status = ThreadStatus.RUNNING;
@@ -650,47 +755,40 @@ public final class Vm {
                     setBackdrop(stage, value);
                 }
             }
-            case "motion_glidesecstoxy" -> {
-                Frame frame = thread.stack.peek();
-                @SuppressWarnings("unchecked")
-                Map<String, Object> state = (Map<String, Object>) frame.scratch(frame.current);
-                double secs = num(input(thread, block, "SECS"));
-                double endX = num(input(thread, block, "X"));
-                double endY = num(input(thread, block, "Y"));
-                if (state == null) {
-                    state = new java.util.HashMap<>();
-                    state.put("startMs", stepStartMs);
-                    state.put("fromX", (double) target.x);
-                    state.put("fromY", (double) target.y);
-                    double durationMs = Math.max(0, secs) * 1000.0;
-                    state.put("durationMs", durationMs);
-                    frame.scratch(frame.current, state);
-                    if (durationMs == 0.0 || target.isStage) {
-                        if (!target.isStage) {
-                            target.x = (float) endX;
-                            target.y = (float) endY;
-                        }
-                        frame.scratch(frame.current, null);
-                        return false;
-                    }
-                }
-                double durationMs = (double) state.get("durationMs");
-                double elapsed = currentMs - (double) state.get("startMs");
-                double frac = durationMs > 0 ? Math.min(1.0, Math.max(0.0, elapsed / durationMs)) : 1.0;
-                double fromX = (double) state.get("fromX");
-                double fromY = (double) state.get("fromY");
-                target.x = (float) (fromX + frac * (endX - fromX));
-                target.y = (float) (fromY + frac * (endY - fromY));
-                if (!target.isStage && target.visible) redrawRequested = true;
-                if (frac >= 1.0) {
-                    frame.scratch(frame.current, null);
-                    return false;
-                }
-                // Gandi motion.glide 调用 util.yield()，同一逻辑步多轮继续插值直到时间到。
-                frame.next = frame.current;
-                thread.yieldSameStep = true;
-                return true;
+            case "motion_ifonedgebounce" -> ifOnEdgeBounce(target);
+            // 边沿 hat 谓词（Gandi 老路：执行 hat 块取布尔返回值）；只由 pollEdgeHats 的探针线程调用。
+            case "event_whengreaterthan" -> {
+                // Gandi hatGreaterThanPredicate：仅支持计时器；响度无音频引擎恒为 false。
+                String option = field(block, "WHENGREATERTHANMENU", 0).toLowerCase(Locale.ROOT);
+                double reference = num(input(thread, block, "VALUE"));
+                return option.equals("timer") && (currentMs - timerStartMs) / 1000.0 > reference;
             }
+            case "event_whentrue" -> {
+                return bool(input(thread, block, "CONDITION"));
+            }
+            case "event_whentouchingobject" -> {
+                return touching(target, field(block, "TOUCHINGOBJECTMENU", 0));
+            }
+            case "motion_glideto" -> {
+                String destination = String.valueOf(input(thread, block, "TO"));
+                double endX;
+                double endY;
+                if ("_mouse_".equals(destination)) {
+                    endX = mouseX;
+                    endY = mouseY;
+                } else if ("_random_".equals(destination)) {
+                    endX = Math.round(project.stageWidth * (random.nextDouble() - 0.5));
+                    endY = Math.round(project.stageHeight * (random.nextDouble() - 0.5));
+                } else {
+                    Sb3Project.Target other = findNamedTarget(destination);
+                    if (other == null) break;
+                    endX = other.x;
+                    endY = other.y;
+                }
+                glideTo(thread, block, target, endX, endY);
+            }
+            case "motion_glidesecstoxy" ->
+                glideTo(thread, block, target, num(input(thread, block, "X")), num(input(thread, block, "Y")));
             case "procedures_call" -> {
                 return callProcedure(thread, block);
             }
@@ -793,9 +891,13 @@ public final class Vm {
                     list.revision++;
                 }
             }
-            case "data_showlist", "data_hidelist" -> {
-                // 监视器可见性由 MonitorLayer 管理；列表监视器尚未支持，先确认列表存在。
-                scratchList(thread, block);
+            case "data_showlist", "data_hidelist", "data_showvariable", "data_hidevariable" -> {
+                boolean show = opcode.startsWith("data_show");
+                boolean variable = opcode.endsWith("variable");
+                String id = variable ? field(block, "VARIABLE", 1) : field(block, "LIST", 1);
+                String name = variable ? field(block, "VARIABLE", 0) : field(block, "LIST", 0);
+                setMonitorVisible(thread.target, id, name, show);
+                if (!variable) scratchList(thread, block);
             }
             case "event_broadcast" -> broadcast(String.valueOf(input(thread, block, "BROADCAST_INPUT")));
             case "event_broadcastandwait" -> {
@@ -940,6 +1042,68 @@ public final class Vm {
         }
         thread.stack.push(frame);
         return recursive && !frame.warp;
+    }
+
+    /** 对齐 Gandi motion.glide：按帧初时刻与当前步时钟插值，每步让出直到时长走完。 */
+    private boolean glideTo(ThreadState thread, JsonValue block, Sb3Project.Target target,
+                            double endX, double endY) {
+        Frame frame = thread.stack.peek();
+        @SuppressWarnings("unchecked")
+        Map<String, Object> state = (Map<String, Object>) frame.scratch(frame.current);
+        double secs = num(input(thread, block, "SECS"));
+        if (state == null) {
+            state = new HashMap<>();
+            state.put("startMs", stepStartMs);
+            state.put("fromX", (double) target.x);
+            state.put("fromY", (double) target.y);
+            double durationMs = Math.max(0, secs) * 1000.0;
+            state.put("durationMs", durationMs);
+            frame.scratch(frame.current, state);
+            if (durationMs == 0.0 || target.isStage) {
+                if (!target.isStage) {
+                    target.x = (float) endX;
+                    target.y = (float) endY;
+                }
+                frame.scratch(frame.current, null);
+                return false;
+            }
+        }
+        double durationMs = (double) state.get("durationMs");
+        double elapsed = currentMs - (double) state.get("startMs");
+        double frac = durationMs > 0 ? Math.min(1.0, Math.max(0.0, elapsed / durationMs)) : 1.0;
+        double fromX = (double) state.get("fromX");
+        double fromY = (double) state.get("fromY");
+        target.x = (float) (fromX + frac * (endX - fromX));
+        target.y = (float) (fromY + frac * (endY - fromY));
+        if (!target.isStage && target.visible) redrawRequested = true;
+        if (frac >= 1.0) {
+            frame.scratch(frame.current, null);
+            return false;
+        }
+        // Gandi motion.glide 调用 util.yield()，同一逻辑步多轮继续插值直到时间到。
+        frame.next = frame.current;
+        thread.yieldSameStep = true;
+        return true;
+    }
+
+    /** 按名字查找目标（Gandi getSpriteTargetByName：按目标顺序，克隆共享角色名时先命中本体）。 */
+    private Sb3Project.Target findNamedTarget(String name) {
+        for (Sb3Project.Target target : project.targets) {
+            if (!target.isStage && target.name.equals(name)) return target;
+        }
+        return null;
+    }
+
+    /** 对齐 Gandi scratch3_data.show/hide Variable/List：按 id 或名称匹配并限定角色，改监视器可见性。 */
+    private void setMonitorVisible(Sb3Project.Target target, String id, String name, boolean visible) {
+        for (Sb3Project.Monitor monitor : project.monitors) {
+            boolean matches = monitor.id.equals(id)
+                || (!name.isEmpty() && monitor.variableName.equals(name));
+            if (!matches) continue;
+            if (monitor.spriteName != null && !monitor.spriteName.isEmpty()
+                && !monitor.spriteName.equals(target.name)) continue;
+            monitor.visible = visible;
+        }
     }
 
     private Sb3Project.Target stage() {

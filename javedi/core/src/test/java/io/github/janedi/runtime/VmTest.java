@@ -1041,6 +1041,101 @@ class VmTest {
         assertTrue(vm.unsupportedOpcodes.isEmpty());
     }
 
+    @Test void edgeHatsFireOnceOnRisingCondition() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "blocks":{
+            "edge":{"opcode":"event_whentrue","next":"move","inputs":{"CONDITION":[2,"cond"]}},
+            "cond":{"opcode":"sensing_keypressed","inputs":{"KEY_OPTION":[1,[10,"space"]]}},
+            "move":{"opcode":"motion_changexby","next":null,"inputs":{"DX":[1,[4,"1"]]}},
+            "greater":{"opcode":"event_whengreaterthan","next":"move2",
+                       "fields":{"WHENGREATERTHANMENU":["timer",null]},
+                       "inputs":{"VALUE":[1,[4,"0.1"]]}},
+            "move2":{"opcode":"motion_changeyby","next":null,"inputs":{"DY":[1,[4,"2"]]}}
+          }}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(0);
+        assertEquals(0, sprite.x, 0.001);
+        // 按住不放：假→真触发一次，条件保持为真不再触发。
+        vm.keyDown("space");
+        vm.step(0.2f);
+        assertEquals(1, sprite.x, 0.001, "条件首次为真应触发");
+        assertEquals(2, sprite.y, 0.001, "计时器大于 0.1 应触发");
+        vm.step(0.2f);
+        assertEquals(1, sprite.x, 0.001, "条件保持为真不得重复触发");
+        vm.step(0.2f);
+        assertEquals(1, sprite.x, 0.001);
+        vm.keyUp("space");
+        vm.step(0.2f);
+        assertEquals(1, sprite.x, 0.001);
+        vm.keyDown("space");
+        vm.step(0.2f);
+        assertEquals(2, sprite.x, 0.001, "假→真的新边沿再次触发");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void ifOnEdgeBounceFlipsDirectionAtStageEdge() throws Exception {
+        java.awt.image.BufferedImage image =
+            new java.awt.image.BufferedImage(100, 100, java.awt.image.BufferedImage.TYPE_INT_ARGB);
+        java.awt.image.BufferedImage opaque = new java.awt.image.BufferedImage(
+            100, 100, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        opaque.createGraphics().fillRect(0, 0, 100, 100);
+        java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
+        javax.imageio.ImageIO.write(opaque, "png", png);
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,"x":228,"y":0,"direction":90,
+          "costumes":[{"name":"c1","assetId":"asset","md5ext":"asset.png","dataFormat":"png",
+                       "rotationCenterX":50,"rotationCenterY":50,"bitmapResolution":1}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"loop"},
+            "loop":{"opcode":"control_forever","next":null,"inputs":{"SUBSTACK":[2,"bounce"]}},
+            "bounce":{"opcode":"motion_ifonedgebounce","next":"walk"},
+            "walk":{"opcode":"motion_movesteps","inputs":{"STEPS":[1,[4,"8"]]}}
+          }}]}
+        """, png.toByteArray()));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(0);
+        // 100px 宽不透明造型在 x=228 已越过右缘（480/2 - 50 = 190）：反弹后方向应指向左。
+        assertTrue(sprite.direction < 90, "direction=" + sprite.direction);
+        assertTrue(sprite.x <= 240, "x=" + sprite.x);
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
+    @Test void layerAndMonitorVisibilityBlocksWork() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"isStage":true,"name":"Stage",
+          "costumes":[{"name":"bg","assetId":"bg","dataFormat":"svg"}],"blocks":{}},
+         {"name":"A","isStage":false,"visible":true,"layerOrder":1,
+          "costumes":[{"name":"c","assetId":"c","dataFormat":"svg"}],
+          "blocks":{"hat":{"opcode":"event_whenflagclicked","next":"hidev"},
+                    "hidev":{"opcode":"data_hidevariable","next":null,"fields":{"VARIABLE":["score","vid"]}}},
+          "variables":{"vid":["score","5"]}},
+         {"name":"B","isStage":false,"visible":true,"layerOrder":2,
+          "costumes":[{"name":"c","assetId":"c","dataFormat":"svg"}],
+          "blocks":{"hat":{"opcode":"event_whenflagclicked","next":"tolayer"},
+                    "tolayer":{"opcode":"looks_gotolayer","next":null,
+                               "fields":{"LAYER_NAME":["back",null]}}}}],
+        "monitors":[{"id":"vid","mode":"default","opcode":"data_variable","visible":true,
+          "x":5,"y":5,"params":{"VARIABLE":"score"},"spriteName":null,
+          "width":0,"height":0,"sliderMin":0,"sliderMax":100,"isDiscrete":true}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var a = project.targets.get(1);
+        var b = project.targets.get(2);
+        assertEquals(1, b.layerOrder, "回到最底层");
+        assertEquals(2, a.layerOrder);
+        assertFalse(project.monitors.get(0).visible, "A 隐藏变量监视器");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
     @Test void rejectsInvalidPackages() throws Exception {
         assertThrows(IOException.class, () -> Sb3Project.load(new byte[]{1,2,3}));
         assertThrows(IOException.class, () -> Sb3Project.load(zip("{")));

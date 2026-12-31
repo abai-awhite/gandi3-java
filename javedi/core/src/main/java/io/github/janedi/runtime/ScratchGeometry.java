@@ -79,6 +79,13 @@ final class ScratchGeometry {
             || mask.top > height / 2.0 || mask.bottom < -height / 2.0;
     }
 
+    /** 对齐 Gandi getBounds：旋转/缩放/翻转后的轴对齐包围盒；{left, right, top, bottom}，无则 null。 */
+    public double[] bounds(Sb3Project.Target target) {
+        Mask mask = mask(target);
+        if (!mask.hasBounds) return null;
+        return new double[]{mask.left, mask.right, mask.top, mask.bottom};
+    }
+
     /** 克隆删除时注销该目标的掩膜缓存。 */
     public void remove(Sb3Project.Target target) {
         masks.remove(target);
