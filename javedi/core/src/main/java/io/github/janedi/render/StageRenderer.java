@@ -524,13 +524,18 @@ public final class StageRenderer implements Disposable {
                 // SpriteBatch 在 flush 时才绑定 uniform：上一个特效角色的批次先生效，再写入新 uniform。
                 batch.flush();
                 effectsShader.setUniformf("u_size", width, height);
-                effectsShader.setUniformf("u_mosaic", (float) state.mosaic());
-                effectsShader.setUniformf("u_pixelate", (float) state.pixelate());
-                effectsShader.setUniformf("u_whirl", (float) state.whirl());
-                effectsShader.setUniformf("u_fisheye", (float) state.fisheye());
-                effectsShader.setUniformf("u_color", (float) state.color());
-                effectsShader.setUniformf("u_brightness", (float) state.brightness());
-                effectsShader.setUniformf("u_ghost", (float) state.ghost());
+                // uniform 转换逐项对齐 Gandi ShaderManager.EFFECT_INFO。
+                double mosaic = Math.max(1, Math.min(512,
+                    Math.round((Math.abs(safe(state.mosaic())) + 10) / 10)));
+                effectsShader.setUniformf("u_mosaic", (float) mosaic);
+                effectsShader.setUniformf("u_pixelate", (float) (Math.abs(safe(state.pixelate())) / 10));
+                effectsShader.setUniformf("u_whirl", (float) (-Math.toRadians(safe(state.whirl()))));
+                effectsShader.setUniformf("u_fisheye", (float) Math.max(0, (safe(state.fisheye()) + 100) / 100));
+                effectsShader.setUniformf("u_color", (float) ((safe(state.color()) / 200) % 1));
+                effectsShader.setUniformf("u_brightness",
+                    (float) (Math.max(-100, Math.min(100, safe(state.brightness()))) / 100));
+                effectsShader.setUniformf("u_ghost",
+                    (float) (1 - Math.max(0, Math.min(100, state.ghost())) / 100));
                 batch.setColor(1f, 1f, 1f, 1f);
                 batch.draw(texture, centerX - originX, centerY - originY, originX, originY,
                     width, height, scaleX, scaleY, rotation, 0, 0, texture.getWidth(), texture.getHeight(), false, false);
@@ -554,6 +559,10 @@ public final class StageRenderer implements Disposable {
 
     private static boolean nonZero(double value) {
         return Double.isFinite(value) && value != 0;
+    }
+
+    private static double safe(double value) {
+        return Double.isFinite(value) ? value : 0;
     }
 
     /** 对齐 Gandi RenderWebGL 特效组合的 GLSL：mosaic→pixelate→whirl→fisheye→采样→亮度→色调→ghost。 */
@@ -586,50 +595,71 @@ public final class StageRenderer implements Disposable {
             uniform float u_color;
             uniform float u_brightness;
             uniform float u_ghost;
+            const vec2 kCenter = vec2(0.5, 0.5);
+            const float epsilon = 1e-3;
+            vec3 convertRGB2HSV(vec3 rgb) {
+                const vec4 hueOffsets = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+                vec4 temp1 = rgb.b > rgb.g ? vec4(rgb.bg, hueOffsets.wz) : vec4(rgb.gb, hueOffsets.xy);
+                vec4 temp2 = rgb.r > temp1.x ? vec4(rgb.r, temp1.yzx) : vec4(temp1.xyw, rgb.r);
+                float m = min(temp2.y, temp2.w);
+                float C = temp2.x - m;
+                return vec3(abs(temp2.z + (temp2.w - temp2.y) / (6.0 * C + epsilon)),
+                    C / (temp2.x + epsilon), temp2.x);
+            }
+            vec3 convertHue2RGB(float hue) {
+                float r = abs(hue * 6.0 - 3.0) - 1.0;
+                float g = 2.0 - abs(hue * 6.0 - 2.0);
+                float b = 2.0 - abs(hue * 6.0 - 4.0);
+                return clamp(vec3(r, g, b), 0.0, 1.0);
+            }
+            vec3 convertHSV2RGB(vec3 hsv) {
+                float c = hsv.z * hsv.y;
+                return convertHue2RGB(hsv.x) * c + hsv.z - c;
+            }
             void main() {
-                vec2 coord = v_texCoords;
-                if (u_mosaic != 0.0) {
-                    coord = fract(coord * u_mosaic);
+                vec2 texcoord0 = v_texCoords;
+                if (u_mosaic != 1.0) {
+                    texcoord0 = fract(u_mosaic * texcoord0);
                 }
                 if (u_pixelate != 0.0) {
-                    vec2 texel = coord * u_size;
-                    texel = (floor(texel / u_pixelate) + 0.5) * u_pixelate;
-                    coord = texel / u_size;
+                    vec2 pixelTexelSize = u_size / u_pixelate;
+                    texcoord0 = (floor(texcoord0 * pixelTexelSize) + kCenter) / pixelTexelSize;
                 }
                 if (u_whirl != 0.0) {
-                    vec2 d = (coord - 0.5) * u_size;
-                    float maxDist = length(u_size * 0.5);
-                    float radius = clamp(length(d) / maxDist, 0.0, 1.0);
-                    float angle = (1.0 - radius) * (1.0 - radius) * radians(u_whirl);
-                    float s = sin(angle);
-                    float c = cos(angle);
-                    d = vec2(d.x * c - d.y * s, d.x * s + d.y * c);
-                    coord = d / u_size + 0.5;
+                    vec2 offset = texcoord0 - kCenter;
+                    float offsetMagnitude = length(offset);
+                    float whirlFactor = max(1.0 - (offsetMagnitude / 0.5), 0.0);
+                    float whirlActual = u_whirl * whirlFactor * whirlFactor;
+                    float sinWhirl = sin(whirlActual);
+                    float cosWhirl = cos(whirlActual);
+                    texcoord0 = mat2(cosWhirl, -sinWhirl, sinWhirl, cosWhirl) * offset + kCenter;
                 }
-                if (u_fisheye != 0.0) {
-                    vec2 d = (coord - 0.5) * 2.0;
-                    float dist = length(d);
-                    float angle = atan(d.y, d.x);
-                    float radius = pow(dist, 1.0 / (1.0 + u_fisheye / 100.0));
-                    coord = vec2(cos(angle), sin(angle)) * radius / 2.0 + 0.5;
+                if (u_fisheye != 1.0) {
+                    vec2 vec = (texcoord0 - kCenter) / kCenter;
+                    float vecLength = length(vec);
+                    float r = pow(min(vecLength, 1.0), u_fisheye) * max(1.0, vecLength);
+                    texcoord0 = kCenter + r * (vec / vecLength) * kCenter;
                 }
-                vec4 texel = texture2D(u_texture, coord);
+                vec4 texel = texture2D(u_texture, texcoord0);
                 vec3 rgb = texel.rgb * v_color.rgb;
-                rgb += u_brightness / 100.0;
-                float angle = radians(u_color * 1.8);
-                vec3 yiq = vec3(
-                    0.299 * rgb.r + 0.587 * rgb.g + 0.114 * rgb.b,
-                    0.596 * rgb.r - 0.274 * rgb.g - 0.322 * rgb.b,
-                    0.211 * rgb.r - 0.523 * rgb.g + 0.312 * rgb.b);
-                float s = sin(angle);
-                float c = cos(angle);
-                vec2 chroma = vec2(yiq.g * c - yiq.b * s, yiq.g * s + yiq.b * c);
-                vec3 outRgb = vec3(
-                    yiq.r + 0.956 * chroma.x + 0.621 * chroma.y,
-                    yiq.r - 0.272 * chroma.x - 0.647 * chroma.y,
-                    yiq.r - 1.106 * chroma.x + 1.703 * chroma.y);
-                float alpha = texel.a * (1.0 - u_ghost / 100.0);
-                gl_FragColor = vec4(clamp(outRgb, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
+                #if 1
+                if (u_color != 0.0) {
+                    vec3 hsv = convertRGB2HSV(rgb);
+                    const float minLightness = 0.11 / 2.0;
+                    const float minSaturation = 0.09;
+                    if (hsv.z < minLightness) {
+                        hsv = vec3(0.0, 1.0, minLightness);
+                    } else if (hsv.y < minSaturation) {
+                        hsv = vec3(0.0, minSaturation, hsv.z);
+                    }
+                    hsv.x = mod(hsv.x + u_color, 1.0);
+                    if (hsv.x < 0.0) hsv.x += 1.0;
+                    rgb = convertHSV2RGB(hsv);
+                }
+                #endif
+                rgb = clamp(rgb + vec3(u_brightness), vec3(0.0), vec3(1.0));
+                float alpha = texel.a * u_ghost;
+                gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
             }
             """;
         com.badlogic.gdx.graphics.glutils.ShaderProgram shader =
