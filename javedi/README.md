@@ -21,7 +21,7 @@ The standalone JAR contains both the Java runtime and the SB3 project. It can be
 
 ## Download the runtime
 
-Download `javedi-1.0.0.jar` from the [desktop-v0.2.0 release](https://github.com/abai-awhite/gandi3-java/releases/tag/desktop-v0.2.0). The release contains the latest verified runtime build with the full Gandi-aligned feature set (graphic effects, interpolation, clones, lists, sound, ask-and-answer, speech bubbles, and every standard block).
+Download `javedi-1.0.0.jar` from the [desktop-v0.2.0 release](https://github.com/abai-awhite/gandi3-java/releases/tag/desktop-v0.2.1). The release contains the latest verified runtime build with the full Gandi-aligned feature set (graphic effects, interpolation, clones, lists, sound, ask-and-answer, speech bubbles, and every standard block).
 
 ## Build from source
 
