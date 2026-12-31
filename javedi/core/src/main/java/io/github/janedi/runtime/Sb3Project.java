@@ -529,6 +529,9 @@ public final class Sb3Project {
         public double ghost;
         public int currentCostume;
         public int layerOrder;
+        /** 运行时拉伸百分比（looks_setstretch 系列），渲染 scale = size × stretch / 100；绿旗重置为 100。 */
+        public double stretchX = 100;
+        public double stretchY = 100;
         /** 运行时说话/思考气泡；null 表示无气泡（looks_say* 设置，绿旗清空）。 */
         public String sayText;
         public boolean sayThink;
@@ -537,6 +540,8 @@ public final class Sb3Project {
         public double prevY;
         public double prevDirection;
         public double prevSize;
+        public double prevScaleX;
+        public double prevScaleY;
         public int prevCostume;
         public double prevColor;
         public double prevBrightness;
@@ -656,6 +661,8 @@ public final class Sb3Project {
             prevY = y;
             prevDirection = direction;
             prevSize = size;
+            prevScaleX = size * stretchX / 10000.0;
+            prevScaleY = size * stretchY / 10000.0;
             prevCostume = currentCostume;
             for (Map.Entry<String, Variable> entry : original.variables.entrySet()) {
                 variables.put(entry.getKey(), entry.getValue().copy());
@@ -692,6 +699,8 @@ public final class Sb3Project {
             this.ghost = 0;
             currentCostume = initialCostume;
             layerOrder = initialLayerOrder;
+            stretchX = 100;
+            stretchY = 100;
             sayText = null;
             sayThink = false;
             for (Variable variable : variables.values()) {

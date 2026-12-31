@@ -253,7 +253,9 @@ final class ScratchGeometry {
                 || target.size <= 0) return;
 
             String style = target.rotationStyle == null ? "all around" : target.rotationStyle;
-            double scale = target.size / 100.0 / resolution;
+            // 渲染 scale = 大小 × 拉伸（Gandi size2d），x/y 各自缩放；负拉伸等价镜像。
+            double scaleX = target.size * target.stretchX / 10000.0 / resolution;
+            double scaleY = target.size * target.stretchY / 10000.0 / resolution;
             double angle;
             boolean flipX = false;
             if (style.equals("left-right")) {
@@ -264,7 +266,7 @@ final class ScratchGeometry {
             } else {
                 angle = Math.toRadians(90 - target.direction);
             }
-            if (!Double.isFinite(angle) || !Double.isFinite(scale)) return;
+            if (!Double.isFinite(angle) || !Double.isFinite(scaleX) || !Double.isFinite(scaleY)) return;
 
             // 输入为造型位图像素坐标：先转成以旋转中心为原点的舞台局部坐标，
             // 再应用缩放、左右翻转、旋转和角色位置，最后翻转成画布左上原点。
@@ -273,7 +275,7 @@ final class ScratchGeometry {
             transform.scale(1, -1);
             transform.translate(target.x, target.y);
             transform.rotate(angle);
-            transform.scale(scale, -scale);
+            transform.scale(scaleX, -scaleY);
             if (flipX) transform.scale(-1, 1);
             transform.translate(-centerX, -centerY);
 

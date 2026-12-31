@@ -252,6 +252,8 @@ public final class Vm {
             target.prevY = target.y;
             target.prevDirection = target.direction;
             target.prevSize = target.size;
+            target.prevScaleX = target.size * target.stretchX / 10000.0;
+            target.prevScaleY = target.size * target.stretchY / 10000.0;
             target.prevCostume = target.currentCostume;
             target.prevColor = target.color;
             target.prevBrightness = target.brightness;
@@ -794,6 +796,13 @@ public final class Vm {
                 target.size = (float) Math.max(0, num(input(thread, block, "SIZE")));
                 if (target.visible && !target.isStage) redrawRequested = true;
             }
+            // 对齐 Gandi setStretch 系列：拉伸百分比乘进渲染 scale（x/y 各轴），舞台不可用。
+            case "looks_setstretch" -> setStretch(target, num(input(thread, block, "X")), num(input(thread, block, "Y")), 0, 0);
+            case "looks_changestretch" -> setStretch(target, target.stretchX, target.stretchY, num(input(thread, block, "X")), num(input(thread, block, "Y")));
+            case "looks_setstretchx" -> setStretch(target, num(input(thread, block, "X")), target.stretchY, 0, 0);
+            case "looks_changestretchx" -> setStretch(target, target.stretchX, target.stretchY, num(input(thread, block, "DX")), 0);
+            case "looks_setstretchy" -> setStretch(target, target.stretchX, num(input(thread, block, "Y")), 0, 0);
+            case "looks_changestretchy" -> setStretch(target, target.stretchX, target.stretchY, 0, num(input(thread, block, "DY")));
             case "looks_changesizeby" -> {
                 target.size = (float) Math.max(0, target.size + num(input(thread, block, "CHANGE")));
                 if (target.visible && !target.isStage) redrawRequested = true;
@@ -1272,6 +1281,18 @@ public final class Vm {
         }
     }
 
+    /** 对齐 Gandi RenderedTarget.setStretch：非有限值忽略；值变化时推进重绘。 */
+    private void setStretch(Sb3Project.Target target, double x, double y, double dx, double dy) {
+        if (target.isStage || !Double.isFinite(x) || !Double.isFinite(y)
+            || !Double.isFinite(dx) || !Double.isFinite(dy)) return;
+        double nextX = x + dx;
+        double nextY = y + dy;
+        if (target.stretchX == nextX && target.stretchY == nextY) return;
+        target.stretchX = nextX;
+        target.stretchY = nextY;
+        if (target.visible) redrawRequested = true;
+    }
+
     /** 对齐 Gandi formatBubble：空文本清除气泡，think 用思考样式。 */
     private void setBubble(Sb3Project.Target target, String text, boolean think) {
         if (target.sayText == null && text == null && target.sayThink == think) return;
@@ -1520,6 +1541,8 @@ public final class Vm {
             case "motion_direction" -> thread.target.direction;
             case "sensing_timer" -> (currentMs - timerStartMs) / 1000.0;
             case "looks_size" -> thread.target.size;
+            case "looks_stretch" ->
+                "y".equalsIgnoreCase(field(block, "AXIS", 0)) ? thread.target.stretchY : thread.target.stretchX;
             case "looks_visible" -> thread.target.visible;
             case "looks_costumenumbername" -> {
                 String kind = field(block, "NUMBER_NAME", 0);

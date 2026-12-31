@@ -1299,6 +1299,37 @@ class VmTest {
         assertTrue(vm.unsupportedOpcodes.isEmpty());
     }
 
+    @Test void stretchBlocksScaleRenderedSizePerAxis() throws Exception {
+        Sb3Project project = Sb3Project.load(zip("""
+        {"targets":[{"name":"s","isStage":false,"visible":true,"size":100,
+          "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],
+          "blocks":{
+            "hat":{"opcode":"event_whenflagclicked","next":"set"},
+            "set":{"opcode":"looks_setstretch","next":"checkX",
+                   "inputs":{"X":[1,[4,"150"]],"Y":[1,[4,"60"]]}},
+            "checkX":{"opcode":"data_setvariableto","next":"change",
+                      "inputs":{"VALUE":[2,"stx"]},"fields":{"VARIABLE":["r","rid"]}},
+            "stx":{"opcode":"looks_stretch","inputs":{"AXIS":[1,"ax"]}},
+            "ax":{"opcode":"looks_stretch_menu","fields":{"AXIS":["x",null]}},
+            "change":{"opcode":"looks_changestretchy","next":null,"inputs":{"DY":[1,[4,"40"]]}}
+          },
+          "variables":{"rid":["r",""]}}]}
+        """));
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        vm.step(0);
+        var sprite = project.targets.get(0);
+        assertEquals(150, sprite.stretchX, 0.001);
+        assertEquals(150, ((Number) sprite.variables.get("rid").value).doubleValue(), 0.001, "stretch x 报告器");
+        vm.step(0);
+        assertEquals(100, sprite.stretchY, 0.001, "changestretchy 从 60 加 40");
+        // 渲染 scale = 大小 × 拉伸 / 10000。
+        var state = io.github.janedi.render.StageRenderer.stateOf(sprite, 100.0, 100.0, 1.0);
+        assertEquals(1.5, state.scaleX(), 0.001, "100% × 150% = 1.5 倍");
+        assertEquals(1.0, state.scaleY(), 0.001, "100% × 100% = 1 倍");
+        assertTrue(vm.unsupportedOpcodes.isEmpty());
+    }
+
     @Test void rejectsInvalidPackages() throws Exception {
         assertThrows(IOException.class, () -> Sb3Project.load(new byte[]{1,2,3}));
         assertThrows(IOException.class, () -> Sb3Project.load(zip("{")));

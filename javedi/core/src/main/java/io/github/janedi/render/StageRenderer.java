@@ -397,17 +397,24 @@ public final class StageRenderer implements Disposable {
         drawSprite(target, texture, width, height, originX, originY, state);
     }
 
-    /** 渲染时的角色视图：位置/方向/大小与全套特效，可能是帧内插值结果。 */
-    private record RenderedState(double x, double y, double size, double direction,
+    /** 渲染时的角色视图：位置/方向/两轴缩放（大小×拉伸）与全套特效，可能是帧内插值结果。 */
+    public record RenderedState(double x, double y, double scaleX, double scaleY, double direction,
                                  double ghost, double color, double brightness,
                                  double fisheye, double whirl, double pixelate, double mosaic) { }
 
     /** 对齐 Gandi tw-interpolate.interpolate：按帧内进度在步初快照与当前值之间插值。 */
     private RenderedState stateOf(Target target, double width, double height) {
+        return stateOf(target, width, height, interpolationAlpha);
+    }
+
+    /** 纯函数版本供测试直接调用。 */
+    public static RenderedState stateOf(Target target, double width, double height, double alpha) {
         double x = target.x;
         double y = target.y;
         double direction = target.direction;
-        double size = target.size;
+        // Gandi 渲染 scale = size2d / 100 = 大小 × 拉伸 / 10000（x/y 各轴）。
+        double scaleX = target.size * target.stretchX / 10000.0;
+        double scaleY = target.size * target.stretchY / 10000.0;
         double ghost = clampEffect(target.ghost);
         double color = target.color;
         double brightness = target.brightness;
@@ -415,30 +422,32 @@ public final class StageRenderer implements Disposable {
         double whirl = target.whirl;
         double pixelate = target.pixelate;
         double mosaic = target.mosaic;
-        if (interpolationAlpha < 1f) {
+        if (alpha < 1f) {
             double dx = target.x - target.prevX;
             double dy = target.y - target.prevY;
             double distance = Math.sqrt(dx * dx + dy * dy);
             // Gandi toleranceOf：大于容差的位移多半是「瞬移」，直接用终点不补。
             double tolerance = Math.max(50, Math.min(240, 1.5 * (width + height)));
             if (distance > 0.1 && distance < tolerance) {
-                x = target.prevX + dx * interpolationAlpha;
-                y = target.prevY + dy * interpolationAlpha;
+                x = target.prevX + dx * alpha;
+                y = target.prevY + dy * alpha;
             }
             // 造型变了就不补方向与缩放（换装是离散变化）。
             if (target.prevCostume == target.currentCostume) {
-                direction = interpolateDirection(target.prevDirection, target.direction, interpolationAlpha);
-                size = target.prevSize + (target.size - target.prevSize) * interpolationAlpha;
+                direction = interpolateDirection(target.prevDirection, target.direction, alpha);
+                // Gandi 插值的是渲染 scale（size2d = 大小 × 拉伸），x/y 各自插值。
+                scaleX = target.prevScaleX + (scaleX - target.prevScaleX) * alpha;
+                scaleY = target.prevScaleY + (scaleY - target.prevScaleY) * alpha;
             }
-            ghost = clampEffect(interpolateEffect(target.prevGhost, target.ghost, 25, interpolationAlpha));
-            color = interpolateEffect(target.prevColor, target.color, 50, interpolationAlpha);
-            brightness = interpolateEffect(target.prevBrightness, target.brightness, 50, interpolationAlpha);
-            fisheye = interpolateEffect(target.prevFisheye, target.fisheye, 50, interpolationAlpha);
-            whirl = interpolateEffect(target.prevWhirl, target.whirl, 180, interpolationAlpha);
-            pixelate = interpolateEffect(target.prevPixelate, target.pixelate, 25, interpolationAlpha);
-            mosaic = interpolateEffect(target.prevMosaic, target.mosaic, 25, interpolationAlpha);
+            ghost = clampEffect(interpolateEffect(target.prevGhost, target.ghost, 25, alpha));
+            color = interpolateEffect(target.prevColor, target.color, 50, alpha);
+            brightness = interpolateEffect(target.prevBrightness, target.brightness, 50, alpha);
+            fisheye = interpolateEffect(target.prevFisheye, target.fisheye, 50, alpha);
+            whirl = interpolateEffect(target.prevWhirl, target.whirl, 180, alpha);
+            pixelate = interpolateEffect(target.prevPixelate, target.pixelate, 25, alpha);
+            mosaic = interpolateEffect(target.prevMosaic, target.mosaic, 25, alpha);
         }
-        return new RenderedState(x, y, size, direction, ghost, color, brightness, fisheye, whirl, pixelate, mosaic);
+        return new RenderedState(x, y, scaleX, scaleY, direction, ghost, color, brightness, fisheye, whirl, pixelate, mosaic);
     }
 
     /** Gandi 方向插值：两端都是 90 度整数角时不补；否则按角度向量加权，避免绕远路。 */
@@ -467,7 +476,9 @@ public final class StageRenderer implements Disposable {
      * 再受单张纹理尺寸与显存像素预算约束；位图造型固定为 1。
      */
     private int svgRasterLevel(Target target, Sb3Project.Costume costume) {
-        double sizeScale = target.isStage ? 1.0 : target.size / 100.0;
+        // 拉伸让两轴各自缩放：栅格倍率按较长轴取，保证高倍显示时不发糊。
+        double sizeScale = target.isStage ? 1.0
+            : Math.max(target.size * target.stretchX, target.size * target.stretchY) / 10000.0;
         if (!Double.isFinite(sizeScale) || sizeScale <= 0) return 1;
         double screenScale = viewport.getScreenWidth() / (double) stageWidth;
         double backBufferScale = Gdx.graphics.getBackBufferWidth() / (double) Math.max(1, Gdx.graphics.getWidth());
@@ -497,9 +508,14 @@ public final class StageRenderer implements Disposable {
         if (!target.isStage) {
             centerX += (float) state.x();
             centerY += (float) state.y();
-            float sizeScale = (float) (state.size() / 100.0);
-            if (!Float.isFinite(sizeScale)) sizeScale = 1;
-            scaleX = scaleY = sizeScale;
+            float sizeScaleX = (float) state.scaleX();
+            float sizeScaleY = (float) state.scaleY();
+            if (!Float.isFinite(sizeScaleX) || !Float.isFinite(sizeScaleY) || sizeScaleX == 0 || sizeScaleY == 0) {
+                sizeScaleX = 1;
+                sizeScaleY = 1;
+            }
+            scaleX = sizeScaleX;
+            scaleY = sizeScaleY;
             if ("left-right".equals(target.rotationStyle)) {
                 if (state.direction() % 360 < 0) scaleX = -scaleX;
             } else if (!("don't rotate".equals(target.rotationStyle) || "do not rotate".equals(target.rotationStyle))) {
