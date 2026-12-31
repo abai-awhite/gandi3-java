@@ -1,6 +1,6 @@
 # javedi Java Runtime
 
-`javedi` runs Gandi/Scratch `.sb3` projects as native desktop applications with Java 25, libGDX, LWJGL3, and OpenGL.
+`javedi` runs Gandi/Scratch `.sb3` projects as native desktop applications with Java 25, libGDX, LWJGL3, and OpenGL. The VM, scheduler, data model, renderer, and audio follow the Gandi runtime semantics: clone caps and layer ordering, edge-activated hats, list blocks with `Cast.toListIndex` rules, GPU graphic-effect shaders, frame interpolation, speech bubbles, ask-and-answer, sound playback, and monitor layers all match the reference implementation.
 
 ## From Gandi 3 to a native game
 
@@ -21,7 +21,7 @@ The standalone JAR contains both the Java runtime and the SB3 project. It can be
 
 ## Download the runtime
 
-Download `javedi-1.0.0.jar` from the [Java Runtime Test v0.1.0 pre-release](https://github.com/abai-awhite/gandi3-java/releases/tag/java-test-v0.1.0). The release includes the latest verified runtime build and example test results.
+Download `javedi-1.0.0.jar` from the [desktop-v0.2.0 release](https://github.com/abai-awhite/gandi3-java/releases/tag/desktop-v0.2.0). The release contains the latest verified runtime build with the full Gandi-aligned feature set (graphic effects, interpolation, clones, lists, sound, ask-and-answer, speech bubbles, and every standard block).
 
 ## Build from source
 
