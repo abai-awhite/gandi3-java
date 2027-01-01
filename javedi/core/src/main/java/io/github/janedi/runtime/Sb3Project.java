@@ -368,6 +368,8 @@ public final class Sb3Project {
         public final float rotationCenterX;
         public final float rotationCenterY;
         public final float bitmapResolution;
+        /** gandiUI 扩展的 UI 节点树（JSON）；无 UI 的造型为 null。 */
+        public final com.badlogic.gdx.utils.JsonValue gandiUi;
         private boolean hasViewBox;
         private float viewBoxX;
         private float viewBoxY;
@@ -383,6 +385,8 @@ public final class Sb3Project {
             rotationCenterX = costume.getFloat("rotationCenterX", 0);
             rotationCenterY = costume.getFloat("rotationCenterY", 0);
             bitmapResolution = costume.getFloat("bitmapResolution", 1);
+            com.badlogic.gdx.utils.JsonValue ui = costume.get("gandiUI");
+            gandiUi = ui != null && ui.isObject() ? ui : null;
         }
 
         /**

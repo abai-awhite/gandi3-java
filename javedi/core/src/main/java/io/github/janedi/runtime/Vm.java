@@ -54,6 +54,8 @@ public final class Vm {
     double mouseX;
     double mouseY;
     boolean mouseDown;
+    /** GandiUI 运行时（UI 节点树/合成/事件）。 */
+    final GandiUiRuntime gandiUi = new GandiUiRuntime();
     private Sb3Project.Target mousePressTarget;
     private double mousePressX;
     private double mousePressY;
@@ -408,6 +410,11 @@ public final class Vm {
         return pen;
     }
 
+    /** GandiUI 运行时（渲染器读 UI 图像用）。 */
+    public GandiUiRuntime ui() {
+        return gandiUi;
+    }
+
     public void mousePosition(float x, float y) {
         if (!Float.isFinite(x) || !Float.isFinite(y)) return;
         if (mouseDown && !mouseDragged) {
@@ -431,6 +438,11 @@ public final class Vm {
             // 不可拖动角色在按下时触发；可拖动角色等松开且未拖动时再触发。
             if (mousePressTarget != null && !mousePressTarget.draggable) {
                 activateClickHats(mousePressTarget);
+            }
+            // gandiUI：命中按钮节点 → 设置 ref 并触发 when(EVENT=click) 帽。
+            String uiHit = gandiUi.click(mouseX, mouseY, project.stageWidth, project.stageHeight);
+            if (uiHit != null) {
+                startHats("gandiUI_when", uiHit);
             }
         } else if (!down && wasDown) {
             Sb3Project.Target pressed = mousePressTarget;
@@ -604,6 +616,19 @@ public final class Vm {
             boolean cleared = false;
             for (JsonValue block : target.blocks.values()) {
                 if (!opcode.equals(block.getString("opcode", ""))) {
+                    continue;
+                }
+                if (opcode.equals("gandiUI_when")) {
+                    if (!"click".equalsIgnoreCase(field(block, "EVENT", 0))) continue;
+                    String idOption = field(block, "ID", 0);
+                    if (value != null && !"*".equals(idOption) && !idOption.equalsIgnoreCase(value)) continue;
+                    String uiNext = block.getString("next", null);
+                    if (uiNext != null) {
+                        ThreadState stream = new ThreadState(target, uiNext, opcode);
+                        threads.add(stream);
+                        started.add(stream);
+                        spawnCounter++;
+                    }
                     continue;
                 }
                 String fieldName = opcode.equals("event_whenkeypressed") ? "KEY_OPTION"
@@ -827,6 +852,12 @@ public final class Vm {
             }
             case "looks_hide" -> target.visible = false;
             case "looks_setsizeto" -> setFencedSize(target, num(input(thread, block, "SIZE")));
+            case "gandiUI_mountCostume" -> gandiUi.mount(target,
+                text(input(thread, block, "COSTUME")), text(input(thread, block, "ID")));
+            case "gandiUI_remove" -> gandiUi.remove(text(input(thread, block, "ID")));
+            case "gandiUI_set" -> gandiUi.set(text(input(thread, block, "ID")),
+                field(block, "KEY", 0), text(input(thread, block, "VALUE")));
+            case "gandiUI_when" -> { /* 事件帽：由 gandiUi.click 触发 */ }
             // 对齐 Gandi setStretch 系列：拉伸百分比乘进渲染 scale（x/y 各轴），舞台不可用。
             case "looks_setstretch" -> setStretch(target, num(input(thread, block, "X")), num(input(thread, block, "Y")), 0, 0);
             case "looks_changestretch" -> setStretch(target, target.stretchX, target.stretchY, num(input(thread, block, "X")), num(input(thread, block, "Y")));
@@ -1626,6 +1657,9 @@ public final class Vm {
                 }
                 yield stage.currentCostume + 1;
             }
+            case "gandiUI_get" -> gandiUi.get(text(nested(thread, block, "ID", depth)), field(block, "KEY", 0));
+            case "gandiUI_event" -> gandiUi.ref();
+            case "gandiUI_menu_uiCostumes" -> field(block, "uiCostumes", 0);
             case "operator_add" -> num(nested(thread, block, "NUM1", depth)) + num(nested(thread, block, "NUM2", depth));
             case "operator_subtract" -> num(nested(thread, block, "NUM1", depth)) - num(nested(thread, block, "NUM2", depth));
             case "operator_multiply" -> num(nested(thread, block, "NUM1", depth)) * num(nested(thread, block, "NUM2", depth));

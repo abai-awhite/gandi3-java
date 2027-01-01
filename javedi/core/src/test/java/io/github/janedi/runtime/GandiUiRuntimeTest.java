@@ -1,0 +1,75 @@
+package io.github.janedi.runtime;
+
+import org.junit.jupiter.api.Test;
+
+import java.nio.file.Path;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** gandiUI 运行时：以星冻潮汐作品的 UI 数据做集成测试（mount/set/get/click/ref）。 */
+class GandiUiRuntimeTest {
+    @Test
+    void starTideUiMountsAndMutates() throws Exception {
+        Path sb3 = Path.of("test/星冻潮汐.sb3");
+        if (!java.nio.file.Files.isRegularFile(sb3)) return;
+        Sb3Project project = Sb3Project.load(sb3);
+        Sb3Project.Target xiaoqi = null;
+        for (Sb3Project.Target target : project.targets) {
+            if ("小栖".equals(target.name)) xiaoqi = target;
+        }
+        assertNotNull(xiaoqi, "小栖 target");
+        GandiUiRuntime ui = new GandiUiRuntime();
+        assertTrue(ui.mount(xiaoqi, "仪表", "台"), "挂载仪表 UI");
+        assertEquals(768, ui.width());
+        assertEquals(432, ui.height());
+        assertEquals(41, ui.nodeCount());
+
+        // 读初始文本与 set/get。
+        assertEquals("星光  开", ui.get("台/标星光", "text"));
+        assertEquals("星冻潮汐", ui.get("台/e4", "text"), "按 name(e4) 读取标题");
+        ui.set("台/标星光", "text", "星光  关");
+        assertEquals("星光  关", ui.get("台/标星光", "text"));
+
+        // 合成图像：非空且有透明像素（UI 不是全屏实心）。
+        java.awt.image.BufferedImage image = ui.image();
+        assertEquals(768, image.getWidth());
+        assertEquals(432, image.getHeight());
+        int opaque = 0;
+        for (int y = 0; y < image.getHeight(); y += 4) {
+            for (int x = 0; x < image.getWidth(); x += 4) {
+                if ((image.getRGB(x, y) >>> 24) > 0) opaque++;
+            }
+        }
+        assertTrue(opaque > 0, "UI 有可见像素");
+
+        // 点击按钮节点（操作0 的 data=跃起）：用节点世界坐标反推舞台坐标。
+        GandiUiRuntime.Node button = null;
+        for (GandiUiRuntime.Node node : ui.roots()) button = findButton(node, button);
+        assertNotNull(button, "存在按钮节点");
+        float ux = button.wx, uy = button.wy;
+        double stageX = (ux * project.stageWidth / (double) ui.width()) - project.stageWidth / 2.0;
+        double stageY = project.stageHeight / 2.0 - (uy * project.stageHeight / (double) ui.height());
+        String hit = ui.click(stageX, stageY, project.stageWidth, project.stageHeight);
+        assertNotNull(hit, "点击命中按钮");
+        assertTrue(hit.equals(button.name), "命中的是同一按钮节点");
+        assertEquals(hit, ui.ref(), "ref 指向命中节点");
+        assertEquals("跃起", ui.get("台/" + ui.ref(), "data"), "命中节点 data=跃起");
+
+        // remove：卸载后清空。
+        ui.remove("台");
+        assertFalse(ui.active());
+    }
+
+    private static GandiUiRuntime.Node findButton(GandiUiRuntime.Node node, GandiUiRuntime.Node found) {
+        if (found != null) return found;
+        if ("button".equals(node.kind)) {
+            float w = node.width > 0 ? node.width : 1, h = node.height > 0 ? node.height : 1;
+            if (w >= 60 && h >= 20) return node;
+        }
+        for (GandiUiRuntime.Node child : node.children) {
+            GandiUiRuntime.Node hit = findButton(child, found);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+}

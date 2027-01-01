@@ -40,6 +40,11 @@ public final class StageRenderer implements Disposable {
     private final SpriteBatch batch = new SpriteBatch();
     private final PenExtension pen;
     private Texture penTexture;
+    private final io.github.janedi.runtime.Vm vmRef;
+    private Texture uiTexture;
+    private long uiRevision = -1;
+    private int[] uiArgb;
+    private byte[] uiRgba;
     private long penRevision = -1;
     private int[] penArgb;
     private byte[] penRgba;
@@ -75,6 +80,7 @@ public final class StageRenderer implements Disposable {
     public StageRenderer(Sb3Project project, PenExtension pen, io.github.janedi.runtime.Vm vm) {
         this.project = project;
         this.pen = pen;
+        this.vmRef = vm;
         this.questionLayer = vm == null ? null : new QuestionLayer(vm);
         this.speechLayer = vm == null ? null : new SpeechLayer(project);
         if (vm != null) vm.setColorProbe(this::readStageRect);
@@ -175,6 +181,7 @@ public final class StageRenderer implements Disposable {
             updateMonitorTexture();
             updateQuestionTexture();
             updateSpeechTexture();
+            updateUiTexture();
             batch.setProjectionMatrix(viewport.getCamera().combined);
             batch.begin();
             try {
@@ -188,6 +195,7 @@ public final class StageRenderer implements Disposable {
                 if (speechTexture != null) batch.draw(speechTexture, 0, 0, stageWidth, stageHeight);
                 if (monitorTexture != null) batch.draw(monitorTexture, 0, 0, stageWidth, stageHeight);
                 if (questionTexture != null) batch.draw(questionTexture, 0, 0, stageWidth, stageHeight);
+                if (uiTexture != null) batch.draw(uiTexture, 0, 0, stageWidth, stageHeight);
             } finally {
                 batch.end();
             }
@@ -228,6 +236,53 @@ public final class StageRenderer implements Disposable {
                 penTexture.draw(pixels, 0, 0);
             }
             penRevision = pen.revision();
+        } finally {
+            pixels.dispose();
+        }
+    }
+
+    private void updateUiTexture() {
+        if (vmRef == null) return;
+        io.github.janedi.runtime.GandiUiRuntime ui = vmRef.ui();
+        if (!ui.active()) {
+            if (uiTexture != null) {
+                uiTexture.dispose();
+                uiTexture = null;
+            }
+            uiRevision = -1;
+            return;
+        }
+        if (uiTexture != null && ui.revision() == uiRevision) return;
+        BufferedImage image = ui.image();
+        if (image == null) return;
+        int width = image.getWidth();
+        int height = image.getHeight();
+        boolean resized = uiTexture != null
+            && (uiTexture.getWidth() != width || uiTexture.getHeight() != height);
+        if (uiArgb == null || uiArgb.length != width * height) {
+            uiArgb = new int[width * height];
+            uiRgba = new byte[width * height * 4];
+        }
+        image.getRGB(0, 0, width, height, uiArgb, 0, width);
+        for (int index = 0; index < uiArgb.length; index++) {
+            int argb = uiArgb[index];
+            int offset = index * 4;
+            uiRgba[offset] = (byte) (argb >>> 16);
+            uiRgba[offset + 1] = (byte) (argb >>> 8);
+            uiRgba[offset + 2] = (byte) argb;
+            uiRgba[offset + 3] = (byte) (argb >>> 24);
+        }
+        Pixmap pixels = new Pixmap(width, height, Pixmap.Format.RGBA8888);
+        try {
+            pixels.getPixels().put(uiRgba).flip();
+            if (uiTexture == null || resized) {
+                if (uiTexture != null) uiTexture.dispose();
+                uiTexture = new Texture(pixels);
+                uiTexture.setFilter(Texture.TextureFilter.Linear, Texture.TextureFilter.Linear);
+            } else {
+                uiTexture.draw(pixels, 0, 0);
+            }
+            uiRevision = ui.revision();
         } finally {
             pixels.dispose();
         }
