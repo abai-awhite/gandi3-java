@@ -635,7 +635,7 @@ class VmTest {
             vm.greenFlag();
             vm.step(0);
             assertTrue(project.targets.get(0).visible);
-            assertEquals(java.util.Set.of("procedures_call_unsupported_mutation", "procedures_call_with_return"),
+            assertEquals(java.util.Set.of("procedures_call_unsupported_mutation"),
                 vm.unsupportedOpcodes);
         }
     }

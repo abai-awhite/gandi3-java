@@ -54,6 +54,9 @@ public final class Vm {
     double mouseX;
     double mouseY;
     boolean mouseDown;
+    /** Gandi 相机/着色器引擎的读数状态（无 WebGL 管线时的近似值）。 */
+    double engineTilt;
+    int procReturnDepth;
     /** GandiUI 运行时（UI 节点树/合成/事件）。 */
     final GandiUiRuntime gandiUi = new GandiUiRuntime();
     private Sb3Project.Target mousePressTarget;
@@ -885,6 +888,20 @@ public final class Vm {
                 if (stage != null) setBackdrop(stage, field(block, "BACKDROP", 0));
             }
             case "sound_seteffectto" -> { /* 声音特效：javedi 无音频特效管线，静默 */ }
+            case "gandiCamera_follow", "gandiCamera_lean", "gandiCamera_ground",
+                 "gandiCamera_pose", "gandiCamera_lift", "gandiCamera_setCamera",
+                 "gandiCamera_cutTo", "gandiCamera_giveBack", "gandiCamera_punch" -> {
+                // Gandi 2.5D 相机参数：javedi 渲染器无对应相机管线，记录 tilt 等读数供表达式读取。
+                if (opcode.equals("gandiCamera_lean")) {
+                    Object tilt = input(thread, block, "TILT");
+                    engineTilt = num(tilt);
+                }
+            }
+            case "gandiShader_attach", "gandiShader_attachPart",
+                 "gandiShader_setParameter", "gandiShader_setShared",
+                 "gandiShader_setScreen", "gandiShader_setScreenColor" -> {
+                // Gandi WebGL 着色器管线：javedi 渲染器无对应实现，静默记录。
+            }
             case "control_while" -> {
                 if (bool(input(thread, block, "CONDITION"))) {
                     Frame frame = new Frame(reference(block, "SUBSTACK"), thread.stack.peek());
@@ -1278,6 +1295,89 @@ public final class Vm {
             }
         }
         return null;
+    }
+
+    /**
+     * Gandi procedures_call_with_return：带返回值的自定义过程（同步内联求值）。
+     * 压入带参数的临时 Frame，过程体内 argument_reporter 读取参数；
+     * 顺序扫描块链（支持 control_if / data_setvariableto），遇 procedures_return 返回值。
+     */
+    private Object callProcedureReturn(ThreadState thread, JsonValue block, int depth) {
+        if (procReturnDepth > 8) return "";
+        procReturnDepth++;
+        try {
+            JsonValue callMutation = block.get("mutation");
+            String code = callMutation == null ? "" : callMutation.getString("proccode", "");
+            Frame caller = thread.stack.peek();
+            Procedure procedure = null;
+            if (mutationFlag(callMutation, "isglobal")) {
+                for (Sb3Project.Target target : project.targets) {
+                    procedure = findProcedure(target, code);
+                    if (procedure != null) break;
+                }
+            } else {
+                procedure = findProcedure(caller.blockTarget, code);
+            }
+            if (procedure == null) {
+                unsupportedOpcodes.add("procedures_call_missing_definition");
+                return "";
+            }
+            JsonValue mutation = procedure.mutation;
+            JsonValue ids = mutationArray(mutation, "argumentids");
+            JsonValue names = mutationArray(mutation, "argumentnames");
+            JsonValue defaults = mutationArray(mutation, "argumentdefaults");
+            Map<String, Object> parameters = new LinkedHashMap<>();
+            JsonValue inputs = block.get("inputs");
+            if (ids != null && names != null) {
+                for (int i = 0; i < ids.size && i < names.size; i++) {
+                    String id = ids.getString(i);
+                    JsonValue descriptor = inputs == null ? null : inputs.get(id);
+                    Object value = descriptor == null || descriptor.size < 2
+                        ? (defaults != null && i < defaults.size ? Sb3Project.scalar(defaults.get(i)) : "")
+                        : evaluate(thread, inputValue(descriptor), depth + 1);
+                    parameters.put(names.getString(i), value);
+                }
+            }
+            Frame frame = new Frame(null, procedure.target);
+            frame.parameters = parameters;
+            thread.stack.push(frame);
+            try {
+                Object value = evalReturnChain(thread, procedure.target.blocks,
+                    procedure.definition.getString("next", null), depth + 1);
+                return value == null ? "" : value;
+            } finally {
+                thread.stack.pop();
+            }
+        } finally {
+            procReturnDepth--;
+        }
+    }
+
+    /** 同步扫描带返回值过程的块链，返回 procedures_return 的值。 */
+    private Object evalReturnChain(ThreadState thread, java.util.Map<String, JsonValue> blocks,
+                                   String start, int depth) {
+        String cursor = start;
+        int steps = 0;
+        while (cursor != null && steps++ < 500) {
+            JsonValue block = blocks.get(cursor);
+            if (block == null) break;
+            String opcode = block.getString("opcode", "");
+            if (opcode.equals("procedures_return")) {
+                return nested(thread, block, "RETURN", depth);
+            }
+            if (opcode.equals("control_if")) {
+                if (bool(nested(thread, block, "CONDITION", depth))) {
+                    Object inside = evalReturnChain(thread, blocks, reference(block, "SUBSTACK"), depth + 1);
+                    if (inside != null) return inside;
+                }
+            } else if (opcode.equals("data_setvariableto")) {
+                Sb3Project.Variable variable = variable(thread.target,
+                    field(block, "VARIABLE", 1), field(block, "VARIABLE", 0));
+                if (variable != null) variable.value = nested(thread, block, "VALUE", depth);
+            }
+            cursor = block.getString("next", null);
+        }
+        return "";
     }
 
     private boolean callProcedure(ThreadState thread, JsonValue block) {
@@ -1721,6 +1821,12 @@ public final class Vm {
             case "gandiUI_get" -> gandiUi.get(text(nested(thread, block, "ID", depth)), field(block, "KEY", 0));
             case "gandiUI_event" -> gandiUi.ref();
             case "gandiUI_menu_uiCostumes" -> field(block, "uiCostumes", 0);
+            case "looks_backdrops" -> field(block, "BACKDROP", 0);
+            case "gandiCamera_menu_rigProps" -> field(block, "rigProps", 0);
+            case "gandiCamera_menu_views" -> field(block, "views", 0);
+            case "gandiCamera_menu_actors" -> field(block, "actors", 0);
+            case "gandiCamera_reading" -> "tilt".equals(field(block, "PROP", 0)) ? engineTilt : 0;
+            case "gandiCamera_ground" -> 0;
             case "operator_add" -> num(nested(thread, block, "NUM1", depth)) + num(nested(thread, block, "NUM2", depth));
             case "operator_subtract" -> num(nested(thread, block, "NUM1", depth)) - num(nested(thread, block, "NUM2", depth));
             case "operator_multiply" -> num(nested(thread, block, "NUM1", depth)) * num(nested(thread, block, "NUM2", depth));
@@ -1757,6 +1863,7 @@ public final class Vm {
             case "operator_and" -> bool(nested(thread, block, "OPERAND1", depth)) && bool(nested(thread, block, "OPERAND2", depth));
             case "operator_or" -> bool(nested(thread, block, "OPERAND1", depth)) || bool(nested(thread, block, "OPERAND2", depth));
             case "operator_not" -> !bool(nested(thread, block, "OPERAND", depth));
+            case "procedures_call_with_return" -> callProcedureReturn(thread, block, depth);
             case "operator_ternary" -> {
                 JsonValue mutation = block.get("mutation");
                 int count = 1;
