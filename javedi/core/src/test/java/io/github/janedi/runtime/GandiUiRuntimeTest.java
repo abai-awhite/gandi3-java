@@ -8,9 +8,15 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** gandiUI 运行时：以星冻潮汐作品的 UI 数据做集成测试（mount/set/get/click/ref）。 */
 class GandiUiRuntimeTest {
+    private static Path locateTest(String name) {
+        Path local = Path.of("test").resolve(name);
+        if (java.nio.file.Files.isRegularFile(local)) return local;
+        return Path.of(System.getProperty("user.dir")).resolveSibling("test").resolve(name);
+    }
+
     @Test
     void starTideUiMountsAndMutates() throws Exception {
-        Path sb3 = Path.of("test/星冻潮汐.sb3");
+        Path sb3 = locateTest("星冻潮汐.sb3");
         if (!java.nio.file.Files.isRegularFile(sb3)) return;
         Sb3Project project = Sb3Project.load(sb3);
         Sb3Project.Target xiaoqi = null;
@@ -51,9 +57,9 @@ class GandiUiRuntimeTest {
         double stageY = project.stageHeight / 2.0 - (uy * project.stageHeight / (double) ui.height());
         String hit = ui.click(stageX, stageY, project.stageWidth, project.stageHeight);
         assertNotNull(hit, "点击命中按钮");
-        assertTrue(hit.equals(button.name), "命中的是同一按钮节点");
+        assertTrue(hit.endsWith("/" + button.name) || hit.equals(button.name), "命中的是同一按钮节点");
         assertEquals(hit, ui.ref(), "ref 指向命中节点");
-        assertEquals("跃起", ui.get("台/" + ui.ref(), "data"), "命中节点 data=跃起");
+        assertEquals("跃起", ui.get(hit, "data"), "命中节点 data=跃起");
 
         // remove：卸载后清空。
         ui.remove("台");
@@ -62,7 +68,7 @@ class GandiUiRuntimeTest {
 
     @Test
     void gandiLightingEngineExtensionLoads() throws Exception {
-        Path source = Path.of("sourse/gandi3-main/packages/editor/public/engine/gandi-lighting.js");
+        Path source = Path.of(System.getProperty("user.dir")).resolveSibling("sourse/gandi3-main/packages/editor/public/engine/gandi-lighting.js");
         if (!java.nio.file.Files.isRegularFile(source)) return;
         String real = java.nio.file.Files.readString(source);
         String stub = Sb3Project.builtinEngineSource("/engine/gandi-lighting.js");
@@ -77,6 +83,50 @@ class GandiUiRuntimeTest {
         vm.loadJsSources(java.util.Map.of("gandiLighting", stub));
         int after = vm.extensions().opcodes().size();
         assertTrue(after - before >= 30, "gandi lighting 注册全部积木");
+    }
+
+    @Test
+    void town2UiRendersWithoutBlackout() throws Exception {
+        Path sb3 = locateTest("秋夜水镇2.sb3");
+        if (!java.nio.file.Files.isRegularFile(sb3)) return;
+        Sb3Project project = Sb3Project.load(sb3);
+        Vm vm = new Vm(project);
+        vm.greenFlag();
+        for (int i = 0; i < 120; i++) vm.step(1f / 30f);
+        assertTrue(vm.ui().active(), "秋夜水镇2 UI 挂载成功");
+        assertEquals(42, vm.ui().nodeCount(), "42 个 UI 节点");
+        // panel（黑幕）默认隐藏，避免开局全黑
+        for (GandiUiRuntime.Node root : vm.ui().roots()) {
+            GandiUiRuntime.Node curtain = findByName(root, "黑幕");
+            if (curtain != null) assertEquals(0f, curtain.opacity, "黑幕默认透明");
+        }
+        assertEquals("提灯旅人", findByNameText(vm), "任务栏玩家名正确");
+    }
+
+    private static String findByNameText(Vm vm) {
+        for (GandiUiRuntime.Node root : vm.ui().roots()) {
+            GandiUiRuntime.Node hit = findLabel(root, "提灯旅人");
+            if (hit != null) return hit.text;
+        }
+        return "";
+    }
+
+    private static GandiUiRuntime.Node findLabel(GandiUiRuntime.Node node, String text) {
+        if (text.equals(node.text)) return node;
+        for (GandiUiRuntime.Node child : node.children) {
+            GandiUiRuntime.Node hit = findLabel(child, text);
+            if (hit != null) return hit;
+        }
+        return null;
+    }
+
+    private static GandiUiRuntime.Node findByName(GandiUiRuntime.Node node, String name) {
+        if (name.equals(node.name)) return node;
+        for (GandiUiRuntime.Node child : node.children) {
+            GandiUiRuntime.Node hit = findByName(child, name);
+            if (hit != null) return hit;
+        }
+        return null;
     }
 
     private static java.io.ByteArrayOutputStream zip(String json) throws Exception {

@@ -38,6 +38,8 @@ public final class GandiUiRuntime {
         String data = "";
         String hit = "pass";
         String artworkSvg = "";
+        String sprite = "";
+        String image = "";
         int fontSize = 16;
         boolean bold = false;
         boolean visible = true;
@@ -52,6 +54,7 @@ public final class GandiUiRuntime {
     private final Map<String, Node> byName = new HashMap<>();
     private final Map<String, Node> byId = new LinkedHashMap<>();
     private final Map<String, BufferedImage> artworkCache = new HashMap<>();
+    private Sb3Project project;
     private String rootId = "";
     private Node ref;
     private boolean dirty = true;
@@ -106,6 +109,11 @@ public final class GandiUiRuntime {
     }
 
     /** 挂载造型的 gandiUI 节点树为 UI 根（ID 为根名，如「台」）。 */
+    public boolean mount(Sb3Project project, Sb3Project.Target target, String costumeName, String rootName) {
+        this.project = project;
+        return mount(target, costumeName, rootName);
+    }
+
     public boolean mount(Sb3Project.Target target, String costumeName, String rootName) {
         Sb3Project.Costume found = null;
         for (Sb3Project.Costume costume : target.costumes) {
@@ -165,8 +173,12 @@ public final class GandiUiRuntime {
         node.width = item.getFloat("width", 0);
         node.height = item.getFloat("height", 0);
         node.opacity = item.getFloat("opacity", 100);
+        // panel（如「黑幕」）是过场层：Gandi 运行时初始隐藏（opacity=0），由 animate/show 淡入淡出。
+        if ("panel".equals(node.kind)) node.opacity = 0;
         node.radius = item.getFloat("radius", 0);
         node.padding = item.getFloat("padding", 0);
+        node.sprite = string(item, "sprite", "");
+        node.image = string(item, "image", "");
         JsonValue artwork = item.get("artwork");
         if (artwork != null && artwork.has("svg")) node.artworkSvg = artwork.getString("svg", "");
         return node;
@@ -255,6 +267,19 @@ public final class GandiUiRuntime {
         for (Node root : roots) layout(root, width / 2f, height / 2f);
     }
 
+    /** gandiUI_show(ID, MODE=show|hide)：切换节点可见性。 */
+    public void show(String id, String mode) {
+        Node node = resolve(id);
+        if (node == null) return;
+        node.visible = !("hide".equalsIgnoreCase(mode) || "false".equalsIgnoreCase(mode));
+        markDirty();
+    }
+
+    /** gandiUI_text(ID, TEXT)：设置节点文本。 */
+    public void text(String id, String value) {
+        set(id, "text", value);
+    }
+
     public String get(String id, String key) {
         Node node = resolve(id);
         if (node == null) return "";
@@ -268,7 +293,7 @@ public final class GandiUiRuntime {
 
     /** gandiUI_event(KEY=ref)：当前事件命中的节点名。 */
     public String ref() {
-        return ref == null ? "" : ref.name;
+        return ref == null ? "" : (rootId.isEmpty() ? ref.name : rootId + "/" + ref.name);
     }
 
     /** 在 UI 树里设置当前事件 ref（测试/外部调用用）。 */
@@ -285,7 +310,7 @@ public final class GandiUiRuntime {
             Node hit = hitTest(roots.get(i), ux, uy);
             if (hit != null) {
                 ref = hit;
-                return hit.name;
+                return ref();
             }
         }
         return null;
@@ -357,6 +382,7 @@ public final class GandiUiRuntime {
         }
         if ("image".equals(node.kind)) {
             BufferedImage art = artwork(node);
+            if (art == null) art = costumeArtwork(node);
             if (art != null && node.width > 0 && node.height > 0) {
                 g.drawImage(art, Math.round(node.wx - node.width / 2f), Math.round(node.wy - node.height / 2f),
                     Math.round(node.width), Math.round(node.height), null);
@@ -399,6 +425,55 @@ public final class GandiUiRuntime {
         } catch (RuntimeException | java.io.IOException error) {
             return null;
         }
+    }
+
+    /** 按节点的 sprite + image 名称查找作品中的造型并光栅化（Gandi UI 常用造型引用）。 */
+    private BufferedImage costumeArtwork(Node node) {
+        if (project == null || node.image == null || node.image.isEmpty()) return null;
+        String key = "costume:" + node.sprite + "/" + node.image;
+        BufferedImage cached = artworkCache.get(key);
+        if (cached != null) return cached;
+        for (Sb3Project.Target target : project.targets) {
+            if (!node.sprite.isEmpty() && !target.name.equals(node.sprite)) continue;
+            for (Sb3Project.Costume costume : target.costumes) {
+                if (!costume.name.equals(node.image)) continue;
+                byte[] bytes = project.asset(costume.md5ext);
+                if (bytes == null) return null;
+                try {
+                    String format = costume.dataFormat == null ? "" : costume.dataFormat.toLowerCase(java.util.Locale.ROOT);
+                    if (format.equals("svg")) bytes = SvgRasterizer.png(bytes);
+                    BufferedImage image = bytes == null ? null : javax.imageio.ImageIO.read(new ByteArrayInputStream(bytes));
+                    if (image != null) artworkCache.put(key, image);
+                    return image;
+                } catch (RuntimeException | java.io.IOException error) {
+                    return null;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** gandiUI_animate(ID, KEY, TO, TIME)：简化为立即设置目标值（无缓动计时）。 */
+    public int animateCalls;
+
+    public void animate(String id, String key, String to) {
+        animateCalls++;
+        Node node = resolve(id);
+        if (node == null) return;
+        double value = 0;
+        try {
+            value = Double.parseDouble(String.valueOf(to).trim());
+        } catch (NumberFormatException ignored) {
+        }
+        switch (key == null ? "" : key) {
+            case "opacity" -> node.opacity = (float) value;
+            case "dy" -> node.y = (float) value;
+            case "dx" -> node.x = (float) value;
+            case "text" -> node.text = String.valueOf(to);
+            default -> { }
+        }
+        relayoutAll();
+        markDirty();
     }
 
     private static Font baseFont;

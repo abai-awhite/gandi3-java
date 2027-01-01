@@ -154,6 +154,11 @@ public final class Vm {
         boolean warp;
         JsonValue condition;
         boolean checkCondition;
+        boolean conditionWhile;
+        String forEachVariable;
+        String forEachId;
+        int forEachLimit;
+        int forEachIndex;
         Sb3Project.Target blockTarget;
         Map<String, Object> parameters;
         String procedure;
@@ -621,7 +626,12 @@ public final class Vm {
                 if (opcode.equals("gandiUI_when")) {
                     if (!"click".equalsIgnoreCase(field(block, "EVENT", 0))) continue;
                     String idOption = field(block, "ID", 0);
-                    if (value != null && !"*".equals(idOption) && !idOption.equalsIgnoreCase(value)) continue;
+                    boolean idMatch = value == null || "*".equals(idOption)
+                        || idOption.equalsIgnoreCase(value)
+                        || idOption.equalsIgnoreCase(gandiUi.ref())
+                        || value.endsWith("/" + idOption)
+                        || idOption.endsWith("/" + value);
+                    if (!idMatch) continue;
                     String uiNext = block.getString("next", null);
                     if (uiNext != null) {
                         ThreadState stream = new ThreadState(target, uiNext, opcode);
@@ -772,7 +782,8 @@ public final class Vm {
                 if (frame.condition != null) {
                     if (frame.checkCondition) {
                         evaluationBudget = 1000;
-                        if (bool(input(thread, frame.condition, "CONDITION"))) {
+                        boolean cond = bool(input(thread, frame.condition, "CONDITION"));
+                        if (frame.conditionWhile ? !cond : cond) {
                             thread.stack.pop();
                             continue;
                         }
@@ -789,7 +800,14 @@ public final class Vm {
                     }
                     continue;
                 }
-                if (frame.forever || --frame.remaining > 0) {
+                if (frame.forEachVariable != null) {
+                    if (++frame.forEachIndex <= frame.forEachLimit) {
+                        setForEachVariable(thread, frame);
+                        frame.next = frame.body;
+                        if (!frame.warp) return false;
+                        continue;
+                    }
+                } else if (frame.forever || --frame.remaining > 0) {
                     frame.next = frame.body;
                     if (!frame.warp) {
                         return false;
@@ -852,12 +870,50 @@ public final class Vm {
             }
             case "looks_hide" -> target.visible = false;
             case "looks_setsizeto" -> setFencedSize(target, num(input(thread, block, "SIZE")));
-            case "gandiUI_mountCostume" -> gandiUi.mount(target,
+            case "gandiUI_mountCostume" -> gandiUi.mount(project, target,
                 text(input(thread, block, "COSTUME")), text(input(thread, block, "ID")));
             case "gandiUI_remove" -> gandiUi.remove(text(input(thread, block, "ID")));
             case "gandiUI_set" -> gandiUi.set(text(input(thread, block, "ID")),
                 field(block, "KEY", 0), text(input(thread, block, "VALUE")));
+            case "gandiUI_show" -> gandiUi.show(text(input(thread, block, "ID")), field(block, "MODE", 0));
+            case "gandiUI_text" -> gandiUi.text(text(input(thread, block, "ID")), text(input(thread, block, "TEXT")));
+            case "gandiUI_animate" -> gandiUi.animate(text(input(thread, block, "ID")),
+                field(block, "KEY", 0), text(input(thread, block, "TO")));
             case "gandiUI_when" -> { /* 事件帽：由 gandiUi.click 触发 */ }
+            case "looks_backdrops" -> {
+                Sb3Project.Target stage = stage();
+                if (stage != null) setBackdrop(stage, field(block, "BACKDROP", 0));
+            }
+            case "sound_seteffectto" -> { /* 声音特效：javedi 无音频特效管线，静默 */ }
+            case "control_while" -> {
+                if (bool(input(thread, block, "CONDITION"))) {
+                    Frame frame = new Frame(reference(block, "SUBSTACK"), thread.stack.peek());
+                    frame.body = frame.next;
+                    frame.next = frame.body;
+                    frame.loop = true;
+                    frame.condition = block;
+                    frame.checkCondition = true;
+                    frame.conditionWhile = true;
+                    thread.stack.push(frame);
+                }
+            }
+            case "control_for_each" -> {
+                Frame frame = new Frame(reference(block, "SUBSTACK"), thread.stack.peek());
+                frame.body = frame.next;
+                frame.next = frame.body;
+                frame.loop = true;
+                frame.forEachVariable = field(block, "VARIABLE", 1);
+                frame.forEachId = field(block, "VARIABLE", 0);
+                frame.forEachLimit = Math.max(0, (int) Math.floor(num(input(thread, block, "VALUE"))));
+                frame.forEachIndex = 0;
+                if (frame.forEachLimit > 0) {
+                    setForEachVariable(thread, frame);
+                    thread.stack.push(frame);
+                }
+            }
+            case "procedures_call_with_return" -> {
+                return callProcedure(thread, block);
+            }
             // 对齐 Gandi setStretch 系列：拉伸百分比乘进渲染 scale（x/y 各轴），舞台不可用。
             case "looks_setstretch" -> setStretch(target, num(input(thread, block, "X")), num(input(thread, block, "Y")), 0, 0);
             case "looks_changestretch" -> setStretch(target, target.stretchX, target.stretchY, num(input(thread, block, "X")), num(input(thread, block, "Y")));
@@ -1281,6 +1337,11 @@ public final class Vm {
         return recursive && !frame.warp;
     }
 
+    private void setForEachVariable(ThreadState thread, Frame frame) {
+        Sb3Project.Variable variable = variable(frame.blockTarget, frame.forEachId, frame.forEachVariable);
+        if (variable != null) variable.value = (double) frame.forEachIndex;
+    }
+
     /** 对齐 Gandi motion.glide：终点在首次执行时缓存（stackFrame），按步时钟插值并每轮让出。 */
     private boolean glideTo(ThreadState thread, JsonValue block, Sb3Project.Target target,
                             double endX, double endY) {
@@ -1696,6 +1757,28 @@ public final class Vm {
             case "operator_and" -> bool(nested(thread, block, "OPERAND1", depth)) && bool(nested(thread, block, "OPERAND2", depth));
             case "operator_or" -> bool(nested(thread, block, "OPERAND1", depth)) || bool(nested(thread, block, "OPERAND2", depth));
             case "operator_not" -> !bool(nested(thread, block, "OPERAND", depth));
+            case "operator_ternary" -> {
+                JsonValue mutation = block.get("mutation");
+                int count = 1;
+                if (mutation != null) {
+                    try {
+                        count = Math.max(1, Integer.parseInt(mutation.getString("items", "1")));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                Object result = nested(thread, block, "ELSE", depth);
+                for (int index = 1; index <= count; index++) {
+                    String condName = index == 1 ? "CONDITION" : "CONDITION" + index;
+                    String thenName = index == 1 ? "THEN" : "THEN" + index;
+                    JsonValue inputs = block.get("inputs");
+                    if (bool(nested(thread, block, condName, depth))) {
+                        JsonValue thenDesc = inputs == null ? null : inputs.get(thenName);
+                        result = thenDesc == null ? 0 : nested(thread, block, thenName, depth);
+                        break;
+                    }
+                }
+                yield result == null ? 0 : result;
+            }
             default -> {
                 var reporter = extensions.reporter(opcode);
                 if (reporter == null) {
