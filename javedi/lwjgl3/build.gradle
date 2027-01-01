@@ -109,12 +109,33 @@ jar {
 // the duplicatesStrategy matters starting in Gradle 7.0; this setting works.
   duplicatesStrategy = DuplicatesStrategy.EXCLUDE
   dependsOn configurations.runtimeClasspath
+  // GraalVM 语言服务声明需要合并：js 与 regex 的 TruffleLanguageProvider 同名，
+  // duplicatesStrategy=EXCLUDE 会吞掉其中一份（regex 语言不可用 -> 正则表达式崩）。
+  def __mergedTruffleFile = {
+    def lines = new LinkedHashSet<String>()
+    configurations.runtimeClasspath.filter { it.name.endsWith('.jar') }.each { f ->
+      try {
+        def zip = new java.util.zip.ZipFile(f)
+        def entry = zip.getEntry('META-INF/services/com.oracle.truffle.api.provider.TruffleLanguageProvider')
+        if (entry != null) {
+          zip.getInputStream(entry).eachLine('UTF-8') { line -> if (line.trim()) lines.add(line.trim()) }
+        }
+        zip.close()
+      } catch (Exception ignored) {}
+    }
+    def outFile = new File(buildDir, 'merged-services/META-INF/services/com.oracle.truffle.api.provider.TruffleLanguageProvider')
+    outFile.parentFile.mkdirs()
+    outFile.text = lines.join('\n') + '\n'
+    return outFile
+  }()
   // GraalJS 的 js artifact 是 pom 引导（真 jar 是 js-language），跳过非 jar 文件。
   from({ configurations.runtimeClasspath.filter { it.name.endsWith('.jar') }.collect { zipTree(it) } }) {
     exclude 'META-INF/services/org.spongepowered.asm.service.IMixinService'
     exclude 'META-INF/services/org.spongepowered.asm.service.IMixinServiceBootstrap'
     exclude 'META-INF/services/org.spongepowered.asm.service.IGlobalPropertyService'
     exclude 'META-INF/services/javax.annotation.processing.Processor'
+    // 该服务由上面的合并块唯一提供（js + regex 语言都必须出现）。
+    exclude 'META-INF/services/com.oracle.truffle.api.provider.TruffleLanguageProvider'
   }
 // these "exclude" lines remove some unnecessary duplicate files in the output JAR.
   exclude('META-INF/INDEX.LIST', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA')
@@ -127,6 +148,31 @@ jar {
 // This setting for Add-Exports ensures a warning on recent JDKs is avoided by LWJGL 3.4.2 and later.
   manifest {
     attributes 'Main-Class': application.mainClass, 'Enable-Native-Access': 'ALL-UNNAMED', 'Multi-Release': 'true', 'Add-Exports': 'java.base/jdk.internal.misc'
+  }
+// 把合并后的 TruffleLanguageProvider 写入最终 jar（from 源去重逻辑会吞掉该文件）。
+  doLast {
+    def mergedFile = new File(buildDir, 'merged-services/META-INF/services/com.oracle.truffle.api.provider.TruffleLanguageProvider')
+    if (mergedFile.exists()) {
+      def jarFile = archiveFile.get().asFile
+      def entryName = 'META-INF/services/com.oracle.truffle.api.provider.TruffleLanguageProvider'
+      def temp = new File(jarFile.parentFile, jarFile.name + '.tmp')
+      new java.util.zip.ZipOutputStream(new java.io.FileOutputStream(temp)).withCloseable { zos ->
+        def zf = new java.util.zip.ZipFile(jarFile)
+        zf.entries().each { e ->
+          if (e.name == entryName) return
+          zos.putNextEntry(new java.util.zip.ZipEntry(e.name))
+          if (!e.isDirectory()) {
+            zf.getInputStream(e).withCloseable { input -> input.transferTo(zos) }
+          }
+          zos.closeEntry()
+        }
+        zf.close()
+        zos.putNextEntry(new java.util.zip.ZipEntry(entryName))
+        zos.write(mergedFile.getText('UTF-8').getBytes('UTF-8'))
+        zos.closeEntry()
+      }
+      java.nio.file.Files.move(temp.toPath(), jarFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    }
   }
 // this last step may help on some OSes that need extra instruction to make runnable JARs.
   doLast {
