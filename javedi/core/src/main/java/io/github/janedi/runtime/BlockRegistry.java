@@ -107,6 +107,11 @@ public final class BlockRegistry {
         reporters.put(opcode, Objects.requireNonNull(implementation));
     }
 
+    /** 是否已有该 opcode（Java 内置实现优先于 JS 扩展注册）。 */
+    public boolean contains(String opcode) {
+        return commands.containsKey(opcode) || reporters.containsKey(opcode);
+    }
+
     public Set<String> opcodes() {
         var result = new java.util.LinkedHashSet<>(commands.keySet());
         result.addAll(reporters.keySet());

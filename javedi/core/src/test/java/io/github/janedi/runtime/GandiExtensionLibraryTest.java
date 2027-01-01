@@ -62,11 +62,17 @@ class GandiExtensionLibraryTest {
             Files.writeString(report, reportText.toString());
         } catch (java.io.IOException ignored) {
         }
-        // TW-IIFE 形态的扩展（已验证可加载）。
+        // TW-IIFE 与 Gandi tempExt 两种形态的扩展（已验证可加载）。
         assertTrue(blockCounts.getOrDefault("example/example-ext.js", 0) >= 8, "example");
         assertTrue(blockCounts.getOrDefault("sipc.ink/Consoles/Consoles.js", 0) >= 12, "Consoles");
         assertTrue(blockCounts.getOrDefault("sipc.ink/Recording/Recording.js", 0) >= 5, "Recording");
         assertTrue(blockCounts.getOrDefault("sipc.ink/CloudMusic/CloudMusic.js", 0) >= 19, "CloudMusic");
+        assertTrue(blockCounts.getOrDefault("qxsck/var-and-list.js", 0) >= 40, "var-and-list");
+        assertTrue(blockCounts.getOrDefault("six-6/regexp.js", 0) >= 18, "regexp");
+        assertTrue(blockCounts.getOrDefault("six-6/datetime.js", 0) >= 10, "datetime");
+        assertTrue(blockCounts.getOrDefault("DilemmaGX/3DMath/Three.js", 0) >= 60, "Three");
+        assertTrue(blockCounts.getOrDefault("Fath/Turbowarp/BigInt.js", 0) >= 20, "BigInt");
+        assertTrue(blockCounts.getOrDefault("SimonShiki/scopeVar.js", 0) >= 8, "scopeVar");
     }
 
     /** 代表性积木执行：var-and-list 的列表操作与 regexp 的匹配。 */

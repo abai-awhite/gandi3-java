@@ -41,6 +41,7 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
     private final Map<String, List<Value>> listeners = new HashMap<>();
     private final Map<String, Object> translations = new HashMap<>();
     private final Value bindings;
+    private final RuntimeBridge runtimeBridge = new RuntimeBridge();
 
     private record JsBlock(Value instance, Value method, boolean reporter) { }
 
@@ -49,7 +50,7 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         context = Context.newBuilder("js").allowAllAccess(true).build();
         bindings = context.getBindings("js");
         bindings.putMember("Scratch", new ScratchBridge());
-        bindings.putMember("runtime", new RuntimeBridge());
+        bindings.putMember("runtime", runtimeBridge);
         installGlobals();
         for (Map.Entry<String, String> entry : sources.entrySet()) {
             try {
@@ -61,7 +62,8 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
             Value tempExt = bindings.getMember("tempExt");
             if (tempExt != null && tempExt.hasMembers() && tempExt.hasMember("Extension")) {
                 try {
-                    Value instance = tempExt.getMember("Extension").newInstance();
+                    // Gandi tempExt.Extension 构造签名 constructor(runtime)：传入 runtime 桥。
+                    Value instance = tempExt.getMember("Extension").newInstance(runtimeBridge);
                     extensionsRegister(instance);
                 } catch (RuntimeException error) {
                     System.err.println("JS 扩展 " + entry.getKey() + " tempExt 注册失败: " + error.getMessage());
@@ -145,6 +147,9 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         context.eval("js", """
             globalThis.window = globalThis;
             globalThis.self = globalThis;
+            globalThis.addEventListener = () => {};
+            globalThis.removeEventListener = () => {};
+            globalThis.dispatchEvent = () => true;
             globalThis.top = globalThis;
             globalThis.navigator = {userAgent: 'javedi', platform: 'java', maxTouchPoints: 0};
             globalThis.location = {href: '', protocol: 'file:', host: ''};
@@ -315,6 +320,8 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
     @Override
     public void register(BlockRegistry registry) {
         for (Map.Entry<String, JsBlock> entry : jsBlocks.entrySet()) {
+            // Java 内置实现优先：已存在的 opcode（如已移植的 str-mani/比较积木）不重复注册。
+            if (registry.contains(entry.getKey())) continue;
             JsBlock block = entry.getValue();
             if (block.reporter()) {
                 registry.reporter(entry.getKey(), context -> invoke(block, context, false));
@@ -421,12 +428,39 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 case "getFormatMessage" -> (ProxyExecutable) arguments -> {
                     if (arguments.length == 0 || arguments[0] == null) return "";
                     Value first = arguments[0];
-                    if (first.hasMembers() && first.hasMember("id")) {
-                        String id = first.getMember("id").asString();
-                        Object mapped = translations.get(id);
-                        if (mapped != null) return mapped;
-                        if (first.hasMember("default")) return first.getMember("default").asString();
-                        return id;
+                    if (first.hasMembers()) {
+                        // Gandi/tw 翻译表对象：{zh-cn: {...}, en: {...}} 或 {id, default} 单条。
+                        if (first.hasMember("id")) {
+                            String id = first.getMember("id").asString();
+                            Object mapped = translations.get(id);
+                            if (mapped != null) return mapped;
+                            return first.hasMember("default") ? first.getMember("default").asString() : id;
+                        }
+                        for (String locale : first.getMemberKeys()) {
+                            Value table = first.getMember(locale);
+                            if (table != null && table.hasMembers()) {
+                                for (String messageKey : table.getMemberKeys()) {
+                                    translations.put(messageKey, table.getMember(messageKey).asString());
+                                }
+                            }
+                        }
+                        // 翻译表本身作为 formatMessage 函数返回：__get(key) 查表。
+                        for (String locale : first.getMemberKeys()) {
+                            Value table = first.getMember(locale);
+                            if (table != null && table.hasMembers() && !table.getMemberKeys().isEmpty()) {
+                                return (ProxyExecutable) args -> {
+                                    if (args.length == 0) return "";
+                                    String messageKey = args[0].hasMembers() && args[0].hasMember("id")
+                                        ? args[0].getMember("id").asString() : args[0].asString();
+                                    if (table.hasMember(messageKey)) return table.getMember(messageKey).asString();
+                                    if (args[0].hasMembers() && args[0].hasMember("default")) {
+                                        return args[0].getMember("default").asString();
+                                    }
+                                    return messageKey;
+                                };
+                            }
+                        }
+                        return (ProxyExecutable) args -> args.length > 0 ? args[0] : "";
                     }
                     String messageKey = first.asString();
                     return translations.getOrDefault(messageKey, messageKey);
@@ -464,14 +498,6 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 case "getMonitorState", "requestUpdateMonitor", "requestTargetsUpdate",
                      "requestRemoveMonitor", "resetAllCaches", "visualReport",
                      "requestRemoveMonitor1" -> (ProxyExecutable) arguments -> null;
-                case "sequencer", "renderer", "scratchBlocks", "flyoutBlocks", "monitorBlocks",
-                     "ccwAPI", "gandi", "lpp", "QuakeManager", "SafeObject", "storage",
-                     "ext_GandiKamera", "ext_shikiScopeVar", "threads", "_monitorState",
-                     "_cloneCounter", "debug", "tragets", "addTarget", "disposeTarget",
-                     "stopForTarget", "_pushThread", "_step", "_stopThread", "removeExecutable",
-                     "_convertBlockForScratchBlocks", "_convertForScratchBlocks",
-                     "startHats1", "addListener", "isPlayerOnly1", "scratchBlocks1",
-                     "monitorState" -> (ProxyExecutable) arguments -> null;
                 default -> null;
             };
         }
@@ -592,12 +618,39 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 case "getFormatMessage" -> (ProxyExecutable) arguments -> {
                     if (arguments.length == 0 || arguments[0] == null) return "";
                     Value first = arguments[0];
-                    if (first.hasMembers() && first.hasMember("id")) {
-                        String id = first.getMember("id").asString();
-                        Object mapped = translations.get(id);
-                        if (mapped != null) return mapped;
-                        if (first.hasMember("default")) return first.getMember("default").asString();
-                        return id;
+                    if (first.hasMembers()) {
+                        // Gandi/tw 翻译表对象：{zh-cn: {...}, en: {...}} 或 {id, default} 单条。
+                        if (first.hasMember("id")) {
+                            String id = first.getMember("id").asString();
+                            Object mapped = translations.get(id);
+                            if (mapped != null) return mapped;
+                            return first.hasMember("default") ? first.getMember("default").asString() : id;
+                        }
+                        for (String locale : first.getMemberKeys()) {
+                            Value table = first.getMember(locale);
+                            if (table != null && table.hasMembers()) {
+                                for (String messageKey : table.getMemberKeys()) {
+                                    translations.put(messageKey, table.getMember(messageKey).asString());
+                                }
+                            }
+                        }
+                        // 翻译表本身作为 formatMessage 函数返回：__get(key) 查表。
+                        for (String locale : first.getMemberKeys()) {
+                            Value table = first.getMember(locale);
+                            if (table != null && table.hasMembers() && !table.getMemberKeys().isEmpty()) {
+                                return (ProxyExecutable) args -> {
+                                    if (args.length == 0) return "";
+                                    String messageKey = args[0].hasMembers() && args[0].hasMember("id")
+                                        ? args[0].getMember("id").asString() : args[0].asString();
+                                    if (table.hasMember(messageKey)) return table.getMember(messageKey).asString();
+                                    if (args[0].hasMembers() && args[0].hasMember("default")) {
+                                        return args[0].getMember("default").asString();
+                                    }
+                                    return messageKey;
+                                };
+                            }
+                        }
+                        return (ProxyExecutable) args -> args.length > 0 ? args[0] : "";
                     }
                     String messageKey = first.asString();
                     return translations.getOrDefault(messageKey, messageKey);
@@ -618,7 +671,7 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                     }
                     return null;
                 };
-                case "vm" -> new RuntimeBridge();
+                case "vm" -> runtimeBridge;
                 default -> null;
             };
         }
