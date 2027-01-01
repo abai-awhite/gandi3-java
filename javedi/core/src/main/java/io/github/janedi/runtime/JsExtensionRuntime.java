@@ -972,8 +972,6 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 }
                 jsBlocks.put(sb3Opcode, new JsBlock(instanceValue, method, reporter));
                 jsBlockArguments.put(sb3Opcode, argumentOrder);
-                System.err.println("DBG-JS registered " + sb3Opcode + " reporter=" + reporter
-                    + " canExecute=" + (method != null && method.canExecute()));
             }
         }
     }
