@@ -337,6 +337,7 @@ public final class Sb3Project {
     /** 声音资产元数据：播放时长 = 采样数 / 采样率。 */
     public static final class Sound {
         public final String name;
+        public final String id;
         public final String md5ext;
         public final String dataFormat;
         public final int rate;
@@ -344,6 +345,7 @@ public final class Sb3Project {
 
         Sound(JsonValue sound) {
             name = sound.getString("name", "");
+            id = sound.getString("id", "");
             dataFormat = sound.getString("dataFormat", "");
             md5ext = sound.getString("md5ext", sound.getString("assetId", "") + "." + dataFormat);
             rate = sound.getInt("rate", 0);
@@ -570,6 +572,7 @@ public final class Sb3Project {
 
     public static final class Target {
         public final String name;
+        public final String id;
         public final boolean isStage;
         /** 对齐 Gandi isOriginal：绿旗时删除克隆、删除克隆积木只对克隆生效。 */
         public boolean isOriginal = true;
@@ -633,6 +636,7 @@ public final class Sb3Project {
 
         Target(JsonValue target) {
             name = target.getString("name", "");
+            id = target.getString("id", "");
             isStage = target.getBoolean("isStage", false);
             layerOrder = target.getInt("layerOrder", 0);
             initialLayerOrder = layerOrder;
@@ -700,6 +704,7 @@ public final class Sb3Project {
          */
         Target(Target original) {
             name = original.name;
+            id = original.id;
             isStage = original.isStage;
             engineStore = original.engineStore;
             tilemap = original.tilemap;

@@ -60,7 +60,10 @@ public final class Lwjgl3Launcher {
         try (ExtensionLoader loader = new ExtensionLoader()) {
             Vm vm = new Vm(project);
             loader.loadClasspath(vm.extensions());
-            if (options.extensions() != null) loader.loadDirectory(options.extensions(), vm.extensions());
+            if (options.extensions() != null) {
+                loader.loadDirectory(options.extensions(), vm.extensions());
+                vm.loadJsExtensionDirectory(options.extensions());
+            }
             Thread thread = Thread.currentThread();
             ClassLoader previous = thread.getContextClassLoader();
             try {

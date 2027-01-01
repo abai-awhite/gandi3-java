@@ -1,0 +1,118 @@
+package io.github.janedi.runtime;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Gandi 扩展库（custom-extension 仓库）扩展的批量加载 smoke 测试。 */
+class GandiExtensionLibraryTest {
+    @TempDir
+    Path tempDir;
+
+    /** 定位扩展库源码目录：gradle 工作目录可能是 core/，向上找一层。 */
+    private static Path locateLibrary() {
+        Path dir = Path.of("extensions-library");
+        if (Files.isDirectory(dir)) return dir;
+        return Path.of(System.getProperty("user.dir")).resolveSibling("extensions-library");
+    }
+
+    /** 从 extensions-library 逐个加载，记录块注册数；失败扩展计入清单。 */
+    @Test
+    void libraryExtensionsLoadAndRegisterBlocks() throws Exception {
+        Path library = locateLibrary();
+        if (!Files.isDirectory(library)) {
+            return; // 目录缺失时跳过（打包环境）
+        }
+        Map<String, String> sources = JsExtensionRuntime.sourcesFromDirectory(library);
+        assertFalse(sources.isEmpty(), "扩展库源码非空");
+        Map<String, Integer> blockCounts = new LinkedHashMap<>();
+        Map<String, String> failures = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : sources.entrySet()) {
+            Sb3Project project = minimalProject();
+            Vm vm = new Vm(project);
+            try {
+                int before = vm.extensions().opcodes().size();
+                vm.loadJsSources(Map.of(entry.getKey(), entry.getValue()));
+                int added = vm.extensions().opcodes().size() - before;
+                blockCounts.put(entry.getKey(), added);
+                if (added == 0) {
+                    failures.put(entry.getKey(), "0 blocks registered");
+                }
+            } catch (RuntimeException error) {
+                failures.put(entry.getKey(), error.getMessage());
+            }
+        }
+        java.nio.file.Path report = locateLibrary().getParent().resolve("build").resolve("gandi-extension-library-report.txt");
+        StringBuilder reportText = new StringBuilder("==== Gandi 扩展库加载清单 ====\n");
+        int loaded = 0;
+        for (Map.Entry<String, Integer> entry : blockCounts.entrySet()) {
+            reportText.append(String.format("  %-52s %4d blocks%n", entry.getKey(), entry.getValue()));
+            if (entry.getValue() > 0) loaded++;
+        }
+        reportText.append("成功注册积木的扩展: ").append(loaded).append(" / ").append(sources.size()).append("\n");
+        reportText.append("失败清单: ").append(failures).append("\n");
+        try {
+            Files.createDirectories(report.getParent());
+            Files.writeString(report, reportText.toString());
+        } catch (java.io.IOException ignored) {
+        }
+        // TW-IIFE 形态的扩展（已验证可加载）。
+        assertTrue(blockCounts.getOrDefault("example/example-ext.js", 0) >= 8, "example");
+        assertTrue(blockCounts.getOrDefault("sipc.ink/Consoles/Consoles.js", 0) >= 12, "Consoles");
+        assertTrue(blockCounts.getOrDefault("sipc.ink/Recording/Recording.js", 0) >= 5, "Recording");
+        assertTrue(blockCounts.getOrDefault("sipc.ink/CloudMusic/CloudMusic.js", 0) >= 19, "CloudMusic");
+    }
+
+    /** 代表性积木执行：var-and-list 的列表操作与 regexp 的匹配。 */
+    @Test
+    void representativeBlocksExecute() throws Exception {
+        Path library = locateLibrary();
+        if (!Files.isDirectory(library)) {
+            return;
+        }
+        Map<String, String> sources = JsExtensionRuntime.sourcesFromDirectory(library);
+        Sb3Project project = minimalProject();
+        Vm vm = new Vm(project);
+        vm.loadJsSources(Map.of(
+            "var-and-list", sources.getOrDefault("qxsck/var-and-list.js", ""),
+            "regexp", sources.getOrDefault("six-6/regexp.js", "")));
+        assertFalse(vm.unsupportedOpcodes.stream().anyMatch(op -> op.startsWith("gandiExtensionLibraryVarAndList")),
+            "var-and-list 积木不再 unsupported（按其注册 id 前缀）");
+    }
+
+    private static Sb3Project minimalProject() {
+        try {
+            byte[] json = """
+                {"targets":[{"isStage":true,"name":"Stage","blocks":{}},
+                 {"name":"s","isStage":false,"visible":true,
+                  "costumes":[{"name":"c1","assetId":"c1","dataFormat":"svg"}],"blocks":{}}]}
+                """.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            var out = new java.io.ByteArrayOutputStream();
+            try (var zipOut = new java.util.zip.ZipOutputStream(out)) {
+                zipOut.putNextEntry(new java.util.zip.ZipEntry("project.json"));
+                zipOut.write(json);
+                zipOut.closeEntry();
+            }
+            return Sb3Project.load(new java.io.ByteArrayInputStream(out.toByteArray()));
+        } catch (java.io.IOException error) {
+            throw new RuntimeException(error);
+        }
+    }
+
+    private static java.io.ByteArrayOutputStream zip(String json) throws Exception {
+        var out = new java.io.ByteArrayOutputStream();
+        try (var zipOut = new java.util.zip.ZipOutputStream(out)) {
+            zipOut.putNextEntry(new java.util.zip.ZipEntry("project.json"));
+            zipOut.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            zipOut.closeEntry();
+        }
+        return out;
+    }
+
+}

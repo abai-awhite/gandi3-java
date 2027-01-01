@@ -6,6 +6,8 @@ import org.graalvm.polyglot.proxy.ProxyExecutable;
 import org.graalvm.polyglot.proxy.ProxyObject;
 
 import java.io.Closeable;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -36,20 +38,278 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
     private final Vm vm;
     private final Map<String, JsBlock> jsBlocks = new LinkedHashMap<>();
     private final Map<String, List<String>> jsBlockArguments = new HashMap<>();
+    private final Map<String, List<Value>> listeners = new HashMap<>();
+    private final Map<String, Object> translations = new HashMap<>();
+    private final Value bindings;
 
     private record JsBlock(Value instance, Value method, boolean reporter) { }
 
     public JsExtensionRuntime(Vm vm, Map<String, String> sources) {
         this.vm = vm;
         context = Context.newBuilder("js").allowAllAccess(true).build();
-        context.getBindings("js").putMember("Scratch", new ScratchBridge());
+        bindings = context.getBindings("js");
+        bindings.putMember("Scratch", new ScratchBridge());
+        bindings.putMember("runtime", new RuntimeBridge());
+        installGlobals();
         for (Map.Entry<String, String> entry : sources.entrySet()) {
             try {
                 context.eval("js", entry.getValue());
             } catch (RuntimeException error) {
                 System.err.println("JS 扩展 " + entry.getKey() + " 加载失败: " + error.getMessage());
             }
+            // Gandi 格式（globalThis.tempExt = {Extension: class, info: ...}）：实例化并注册。
+            Value tempExt = bindings.getMember("tempExt");
+            if (tempExt != null && tempExt.hasMembers() && tempExt.hasMember("Extension")) {
+                try {
+                    Value instance = tempExt.getMember("Extension").newInstance();
+                    extensionsRegister(instance);
+                } catch (RuntimeException error) {
+                    System.err.println("JS 扩展 " + entry.getKey() + " tempExt 注册失败: " + error.getMessage());
+                }
+                context.eval("js", "delete globalThis.tempExt");
+            }
         }
+    }
+
+    /** 递归加载目录（含子目录）里的全部 .js 扩展，按文件名排序保证确定性。 */
+    public static Map<String, String> sourcesFromDirectory(Path directory) throws java.io.IOException {
+        if (!java.nio.file.Files.isDirectory(directory)) {
+            throw new java.io.IOException("扩展目录不存在: " + directory);
+        }
+        Map<String, String> sources = new LinkedHashMap<>();
+        try (var walk = java.nio.file.Files.walk(directory)) {
+            walk.filter(Files::isRegularFile)
+                .filter(path -> path.getFileName().toString().toLowerCase(java.util.Locale.ROOT).endsWith(".js"))
+                .sorted(java.util.Comparator.comparing(path -> directory.relativize(path).toString()))
+                .forEach(path -> {
+                    try {
+                        sources.put(directory.relativize(path).toString(),
+                            Files.readString(path, java.nio.charset.StandardCharsets.UTF_8));
+                    } catch (java.io.IOException error) {
+                        System.err.println("JS 扩展读取失败 " + path + ": " + error.getMessage());
+                    }
+                });
+        }
+        return sources;
+    }
+
+    /** 浏览器/宿主全局的最小实现：fetch、XMLHttpRequest、定时器、消息提示。 */
+    private void installGlobals() {
+        // fetch：同步 HTTP，包一层原生 Promise（Gandi/tw 扩展普遍 await fetch）。
+        bindings.putMember("fetch", (ProxyExecutable) arguments -> {
+            String url = arguments.length > 0 ? arguments[0].asString() : "";
+            Value promise = context.eval("js", "new Promise((res, rej) => { globalThis.__fetchResolve = res; globalThis.__fetchReject = rej; })");
+            try {
+                Value response = asJsValue(new FetchResponse(url));
+                Value resolve = context.getBindings("js").getMember("__fetchResolve");
+                if (resolve != null) resolve.execute(response);
+            } catch (RuntimeException error) {
+                Value reject = context.getBindings("js").getMember("__fetchReject");
+                if (reject != null) reject.execute(error.getMessage());
+            }
+            return promise;
+        });
+        // 定时器：回调排队到 VM 主循环（帧级精度，避免多线程操作 Context）。
+        bindings.putMember("setTimeout", (ProxyExecutable) arguments -> {
+            long delay = arguments.length > 1 && arguments[1].isNumber() ? (long) (arguments[1].asDouble()) : 0;
+            Value callback = arguments.length > 0 ? arguments[0] : null;
+            int id = nextTimerId++;
+            jsTimers.add(new JsTimer(id, callback, System.currentTimeMillis() + Math.max(0, delay), 0));
+            return id;
+        });
+        bindings.putMember("setInterval", (ProxyExecutable) arguments -> {
+            long delay = arguments.length > 1 && arguments[1].isNumber() ? (long) (arguments[1].asDouble()) : 0;
+            Value callback = arguments.length > 0 ? arguments[0] : null;
+            int id = nextTimerId++;
+            jsTimers.add(new JsTimer(id, callback, System.currentTimeMillis() + Math.max(0, delay), Math.max(1, delay)));
+            return id;
+        });
+        bindings.putMember("clearTimeout", (ProxyExecutable) arguments -> {
+            if (arguments.length > 0 && arguments[0].isNumber()) clearTimer(arguments[0].asInt());
+            return null;
+        });
+        bindings.putMember("clearInterval", (ProxyExecutable) arguments -> {
+            if (arguments.length > 0 && arguments[0].isNumber()) clearTimer(arguments[0].asInt());
+            return null;
+        });
+        bindings.putMember("alert", (ProxyExecutable) arguments -> {
+            System.err.println("[扩展提示] " + (arguments.length > 0 ? arguments[0].asString() : ""));
+            return null;
+        });
+        bindings.putMember("console", ProxyObject.fromMap(Map.of(
+            "log", (ProxyExecutable) arguments -> { logArgs("log", arguments); return null; },
+            "warn", (ProxyExecutable) arguments -> { logArgs("warn", arguments); return null; },
+            "error", (ProxyExecutable) arguments -> { logArgs("error", arguments); return null; },
+            "info", (ProxyExecutable) arguments -> { logArgs("info", arguments); return null; })));
+        // 浏览器全局别名：Gandi/tw 扩展的标准 wrapper 是 (function (Scratch) {...})(window.Scratch || ...)。
+        context.eval("js", """
+            globalThis.window = globalThis;
+            globalThis.self = globalThis;
+            globalThis.top = globalThis;
+            globalThis.navigator = {userAgent: 'javedi', platform: 'java', maxTouchPoints: 0};
+            globalThis.location = {href: '', protocol: 'file:', host: ''};
+            const __stubElement = () => ({
+                style: {}, children: [], classList: {add: () => {}, remove: () => {}},
+                setAttribute: () => {}, appendChild: () => {}, addEventListener: () => {},
+                removeEventListener: () => {}, remove: () => {}, getContext: () => null,
+                textContent: '', innerHTML: '', width: 0, height: 0,
+            });
+            globalThis.document = {
+                createElement: tag => __stubElement(),
+                createTextNode: text => ({textContent: String(text)}),
+                getElementById: () => null,
+                querySelector: () => null,
+                querySelectorAll: () => [],
+                addEventListener: () => {},
+                removeEventListener: () => {},
+                body: __stubElement(),
+                head: __stubElement(),
+                documentElement: __stubElement(),
+            };
+            const __storage = new Map();
+            globalThis.localStorage = {
+                getItem: key => __storage.has(String(key)) ? __storage.get(String(key)) : null,
+                setItem: (key, value) => __storage.set(String(key), String(value)),
+                removeItem: key => __storage.delete(String(key)),
+                clear: () => __storage.clear(),
+                key: index => Array.from(__storage.keys())[index] ?? null,
+                get length() { return __storage.size; },
+            };
+            globalThis.sessionStorage = globalThis.localStorage;
+            globalThis.requestAnimationFrame = callback => { callback && callback(Date.now()); return 0; };
+            globalThis.cancelAnimationFrame = () => {};
+            globalThis.matchMedia = () => ({matches: false, addListener: () => {}, removeListener: () => {}});
+            globalThis.history = {pushState: () => {}, replaceState: () => {}};
+            globalThis.getComputedStyle = () => ({getPropertyValue: () => ''});
+        """);
+    }
+
+    private record JsTimer(int id, Value callback, long dueMs, long intervalMs) { }
+    private final List<JsTimer> jsTimers = new ArrayList<>();
+
+    /** VM 每步调用：执行到期的 JS 定时器回调。 */
+    public void fireTimers() {
+        if (jsTimers.isEmpty()) return;
+        long now = System.currentTimeMillis();
+        List<JsTimer> due = null;
+        for (JsTimer timer : jsTimers) {
+            if (timer.dueMs() <= now) {
+                if (due == null) due = new ArrayList<>();
+                due.add(timer);
+            }
+        }
+        if (due == null) return;
+        for (JsTimer timer : due) {
+            try {
+                if (timer.callback() != null && timer.callback().canExecute()) {
+                    timer.callback().execute();
+                }
+            } catch (RuntimeException error) {
+                System.err.println("JS 定时器回调失败: " + error.getMessage());
+            } finally {
+                if (timer.intervalMs() <= 0) {
+                    clearTimer(timer.id());
+                } else {
+                    jsTimers.remove(timer);
+                    jsTimers.add(new JsTimer(timer.id(), timer.callback(), now + timer.intervalMs(), timer.intervalMs()));
+                }
+            }
+        }
+    }
+
+    private int nextTimerId = 1;
+
+    private void clearTimer(int id) {
+        jsTimers.removeIf(timer -> timer.id() == id);
+    }
+
+    private void logArgs(String level, Value[] arguments) {
+        StringBuilder builder = new StringBuilder("[JS ").append(level).append("] ");
+        for (Value argument : arguments) {
+            if (builder.length() > 0) builder.append(' ');
+            builder.append(argument == null ? "undefined" : argument.as(Object.class));
+        }
+        System.err.println(builder);
+    }
+
+    /** 同步 HTTP fetch 的 Response 视图（json/text/ok/status）。 */
+    public final class FetchResponse implements ProxyObject {
+        private final String url;
+        private byte[] body;
+        private int status = 0;
+        private String error;
+
+        FetchResponse(String url) {
+            this.url = url;
+            try {
+                var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(url))
+                    .timeout(java.time.Duration.ofSeconds(20)).GET().build();
+                var response = java.net.http.HttpClient.newHttpClient()
+                    .send(request, java.net.http.HttpResponse.BodyHandlers.ofByteArray());
+                status = response.statusCode();
+                body = response.body();
+            } catch (Exception requestError) {
+                status = 0;
+                body = new byte[0];
+                this.error = requestError.getMessage();
+            }
+        }
+
+        public boolean ok() { return status >= 200 && status < 300; }
+        public int status() { return status; }
+        public String errorText() { return error == null ? "" : error; }
+
+        public String text() {
+            return body == null ? "" : new String(body, java.nio.charset.StandardCharsets.UTF_8);
+        }
+
+        public Value json() {
+            try {
+                return context.eval("js", "(" + text() + ")");
+            } catch (RuntimeException error) {
+                throw new RuntimeException("JSON 解析失败: " + error.getMessage());
+            }
+        }
+
+        @Override
+        public Object getMember(String key) {
+            return switch (key) {
+                case "ok" -> ok();
+                case "status" -> status;
+                case "url" -> url;
+                case "text" -> (ProxyExecutable) arguments -> text();
+                case "json" -> (ProxyExecutable) arguments -> json();
+                default -> null;
+            };
+        }
+
+        public Object invokeMember(String name, Object... arguments) {
+            Object member = getMember(name);
+            if (member instanceof ProxyExecutable executable) {
+                Value[] values = new Value[arguments.length];
+                for (int i = 0; i < arguments.length; i++) values[i] = Value.asValue(arguments[i]);
+                return executable.execute(values);
+            }
+            return member;
+        }
+
+        @Override
+        public Object getMemberKeys() { return new String[] {"ok", "status", "url", "text", "json"}; }
+
+        @Override
+        public boolean hasMember(String key) {
+            return switch (key) { case "ok", "status", "url", "text", "json" -> true; default -> false; };
+        }
+
+        @Override
+        public void putMember(String key, Value value) { }
+
+        @Override
+        public boolean removeMember(String key) { return false; }
+    }
+
+    private Value asJsValue(Object host) {
+        return context.asValue(host);
     }
 
     @Override
@@ -93,6 +353,218 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         return result == null ? null : String.valueOf(result);
     }
 
+    /**
+     * 全局 runtime 桥：覆盖 Gandi/tw 扩展的高频 runtime API（约 25 个易桥方法）；
+     * 深层系统（renderer/sequencer/ccwAPI）返回受限 stub，扩展自行降级。
+     */
+    public final class RuntimeBridge implements ProxyObject {
+        private final Map<String, Object> written = new HashMap<>();
+
+        @Override
+        public Object getMember(String key) {
+            Object custom = written.get(key);
+            if (custom != null) return custom;
+            return switch (key) {
+                case "runtime" -> this;
+                case "vm" -> this;
+                case "_events" -> eventsStub();
+                case "stageWidth" -> vm.project.stageWidth;
+                case "stageHeight" -> vm.project.stageHeight;
+                case "targets" -> targetArray();
+                case "getTargetForStage" -> (ProxyExecutable) arguments -> {
+                    for (Sb3Project.Target candidate : vm.project.targets) {
+                        if (candidate.isStage) return new TargetProxy(candidate);
+                    }
+                    return null;
+                };
+                case "_stageTarget" -> (ProxyExecutable) arguments -> {
+                    for (Sb3Project.Target candidate : vm.project.targets) {
+                        if (candidate.isStage) return new TargetProxy(candidate);
+                    }
+                    return null;
+                };
+                case "getEditingTarget", "_editingTarget" -> (ProxyExecutable) arguments -> {
+                    for (Sb3Project.Target candidate : vm.project.targets) {
+                        if (!candidate.isStage) return new TargetProxy(candidate);
+                    }
+                    return null;
+                };
+                case "getSpriteTargetByName" -> (ProxyExecutable) arguments -> {
+                    String name = arguments.length > 0 ? arguments[0].asString() : "";
+                    for (Sb3Project.Target candidate : vm.project.targets) {
+                        if (candidate.name.equals(name)) return new TargetProxy(candidate);
+                    }
+                    return null;
+                };
+                case "getTargetById" -> (ProxyExecutable) arguments -> {
+                    String id = arguments.length > 0 ? arguments[0].asString() : "";
+                    for (Sb3Project.Target candidate : vm.project.targets) {
+                        if (candidate.id.equals(id)) return new TargetProxy(candidate);
+                    }
+                    return null;
+                };
+                case "requestRedraw" -> (ProxyExecutable) arguments -> {
+                    vm.redrawRequested = true;
+                    return null;
+                };
+                case "isPlayerOnly" -> (ProxyExecutable) arguments -> true;
+                case "greenFlag" -> (ProxyExecutable) arguments -> {
+                    vm.greenFlag();
+                    return null;
+                };
+                case "stopAll" -> (ProxyExecutable) arguments -> {
+                    vm.stopAllThreads();
+                    return null;
+                };
+                case "startHats" -> (ProxyExecutable) arguments -> startHats(arguments);
+                case "startHatsWithParams" -> (ProxyExecutable) arguments -> startHats(arguments);
+                case "getFormatMessage" -> (ProxyExecutable) arguments -> {
+                    if (arguments.length == 0 || arguments[0] == null) return "";
+                    Value first = arguments[0];
+                    if (first.hasMembers() && first.hasMember("id")) {
+                        String id = first.getMember("id").asString();
+                        Object mapped = translations.get(id);
+                        if (mapped != null) return mapped;
+                        if (first.hasMember("default")) return first.getMember("default").asString();
+                        return id;
+                    }
+                    String messageKey = first.asString();
+                    return translations.getOrDefault(messageKey, messageKey);
+                };
+                case "on" -> (ProxyExecutable) arguments -> {
+                    if (arguments.length > 1) {
+                        String event = arguments[0].asString();
+                        listeners.computeIfAbsent(event, ignored -> new ArrayList<>()).add(arguments[1]);
+                    }
+                    return null;
+                };
+                case "off" -> (ProxyExecutable) arguments -> {
+                    if (arguments.length > 1) {
+                        String event = arguments[0].asString();
+                        List<Value> bucket = listeners.get(event);
+                        if (bucket != null) bucket.remove(arguments[1]);
+                    }
+                    return null;
+                };
+                case "emit", "emitProjectChanged" -> (ProxyExecutable) arguments -> null;
+                case "logSystem" -> (ProxyExecutable) arguments -> {
+                    System.err.println("[JS runtime] " + (arguments.length > 0 ? arguments[0] : ""));
+                    return null;
+                };
+                case "ioDevices" -> (ProxyExecutable) arguments -> ioDevicesProxy();
+                case "extensionStorage" -> ProxyObject.fromMap(Map.of());
+                case "exports" -> ProxyObject.fromMap(Map.of());
+                case "getGandiAssetContent" -> (ProxyExecutable) arguments -> {
+                    String md5 = arguments.length > 0 ? arguments[0].asString() : "";
+                    byte[] asset = vm.project.asset(md5);
+                    return asset == null ? null
+                        : new String(asset, java.nio.charset.StandardCharsets.UTF_8);
+                };
+                case "getGandiAssetsFileList" -> (ProxyExecutable) arguments -> context.eval("js", "[]");
+                case "getMonitorState", "requestUpdateMonitor", "requestTargetsUpdate",
+                     "requestRemoveMonitor", "resetAllCaches", "visualReport",
+                     "requestRemoveMonitor1" -> (ProxyExecutable) arguments -> null;
+                case "sequencer", "renderer", "scratchBlocks", "flyoutBlocks", "monitorBlocks",
+                     "ccwAPI", "gandi", "lpp", "QuakeManager", "SafeObject", "storage",
+                     "ext_GandiKamera", "ext_shikiScopeVar", "threads", "_monitorState",
+                     "_cloneCounter", "debug", "tragets", "addTarget", "disposeTarget",
+                     "stopForTarget", "_pushThread", "_step", "_stopThread", "removeExecutable",
+                     "_convertBlockForScratchBlocks", "_convertForScratchBlocks",
+                     "startHats1", "addListener", "isPlayerOnly1", "scratchBlocks1",
+                     "monitorState" -> (ProxyExecutable) arguments -> null;
+                default -> null;
+            };
+        }
+
+        /** lpp 等扩展从 _events["QUESTION"] 劫持 vm 实例：提供带 props.vm 的桩。 */
+        private Value eventsStub() {
+            Value array = context.eval("js", "[{}]");
+            Value item = array.getArrayElement(0);
+            Value props = context.eval("js", "{}");
+            props.putMember("vm", this);
+            props.putMember("ScratchBlocks", this);
+            item.putMember("props", props);
+            return array;
+        }
+
+        private Value startHats(Value[] arguments) {
+            String opcode = arguments.length > 0 ? arguments[0].asString() : "";
+            vm.startHats(opcode, "");
+            return context.eval("js", "[]");
+        }
+
+        private Object ioDevicesProxy() {
+            return ProxyObject.fromMap(Map.of(
+                "keyboard", ProxyObject.fromMap(Map.of(
+                    "getKeyIsDown", (ProxyExecutable) arguments -> {
+                        String key = arguments.length > 0 ? arguments[0].asString().toLowerCase() : "";
+                        return key.equals("any") ? !vm.keys.isEmpty() : vm.keys.contains(key);
+                    })),
+                "mouse", ProxyObject.fromMap(Map.of(
+                    "getScratchX", (ProxyExecutable) arguments -> vm.mouseX,
+                    "getScratchY", (ProxyExecutable) arguments -> vm.mouseY,
+                    "getMousePressed", (ProxyExecutable) arguments -> vm.mouseDown))));
+        }
+
+        private Value targetArray() {
+            Value array = context.eval("js", "[]");
+            for (Sb3Project.Target candidate : vm.project.targets) {
+                array.invokeMember("push", new TargetProxy(candidate));
+            }
+            return array;
+        }
+
+        @Override
+        public Object getMemberKeys() {
+            return new String[] {"stageWidth", "stageHeight", "targets"};
+        }
+
+        @Override
+        public boolean hasMember(String key) {
+            return true;
+        }
+
+        @Override
+        public void putMember(String key, Value value) {
+            // 扩展会往 runtime 上挂自己的类/状态（如 runtime.QuakeManager = ...）。
+            written.put(key, value);
+        }
+
+        @Override
+        public boolean removeMember(String key) {
+            written.remove(key);
+            return false;
+        }
+
+        /** GraalJS 通过反射识别 invokeMember 方法来支持 ProxyObject 的方法调用。 */
+        public Object invokeMember(String name, Object... arguments) {
+            Object member = getMember(name);
+            if (member instanceof ProxyExecutable executable) {
+                Value[] values = new Value[arguments.length];
+                for (int index = 0; index < arguments.length; index++) {
+                    values[index] = Value.asValue(arguments[index]);
+                }
+                return executable.execute(values);
+            }
+            if (member != null) {
+                try {
+                    java.lang.reflect.Method invoke = member.getClass().getMethod("invokeMember", String.class, Object[].class);
+                    return invoke.invoke(member, name, arguments);
+                } catch (NoSuchMethodException ignored) {
+                } catch (ReflectiveOperationException error) {
+                    if (error.getCause() instanceof RuntimeException runtimeError) throw runtimeError;
+                    throw new RuntimeException(error);
+                }
+            }
+            return member;
+        }
+    }
+
+    /** 直接注册一个扩展实例（tempExt 流程用）。 */
+    private void extensionsRegister(Object instance) {
+        new ExtensionsBridge().doRegister(instance);
+    }
+
     /** Scratch 全局对象桥：extensions.register + BlockType/ArgumentType/Cast。 */
     public final class ScratchBridge implements ProxyObject {
         @Override
@@ -101,26 +573,65 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 case "extensions" -> new ExtensionsBridge();
                 case "BlockType" -> ProxyObject.fromMap(Map.of(
                     "COMMAND", "command", "REPORTER", "reporter", "BOOLEAN", "boolean",
-                    "CONDITIONAL", "conditional", "HAT", "hat"));
+                    "CONDITIONAL", "conditional", "HAT", "hat", "BUTTON", "button",
+                    "LABEL", "label"));
                 case "ArgumentType" -> ProxyObject.fromMap(Map.ofEntries(
                     Map.entry("ANGLE", "angle"), Map.entry("BOOLEAN", "boolean"),
                     Map.entry("COLOR", "color"), Map.entry("NUMBER", "number"),
                     Map.entry("STRING", "string"), Map.entry("MATRIX", "matrix"),
-                    Map.entry("NOTEDIVIDER", "note-divider"), Map.entry("NOTE", "note")));
+                    Map.entry("NOTEDIVIDER", "note-divider"), Map.entry("NOTE", "note"),
+                    Map.entry("QUESTION", "question"), Map.entry("PIXEL", "pixel"),
+                    Map.entry("BROADCAST", "broadcast"), Map.entry("LIST", "list"),
+                    Map.entry("VARIABLE", "variable"), Map.entry("IMAGE", "image"),
+                    Map.entry("COSTUME", "costume"), Map.entry("SOUND", "sound"),
+                    Map.entry("SPRITE", "sprite"), Map.entry("STAGE", "stage"),
+                    Map.entry("NUMBER_POSITIVE", "number-positive"), Map.entry("NUMBER_NONNEGATIVE", "number-nonnegative"),
+                    Map.entry("INTEGER", "integer"), Map.entry("WHOLE", "whole")));
                 case "Cast" -> new CastBridge();
+                // Gandi 格式（tempExt.Extension）的构造函数普遍调用 Scratch.getFormatMessage。
+                case "getFormatMessage" -> (ProxyExecutable) arguments -> {
+                    if (arguments.length == 0 || arguments[0] == null) return "";
+                    Value first = arguments[0];
+                    if (first.hasMembers() && first.hasMember("id")) {
+                        String id = first.getMember("id").asString();
+                        Object mapped = translations.get(id);
+                        if (mapped != null) return mapped;
+                        if (first.hasMember("default")) return first.getMember("default").asString();
+                        return id;
+                    }
+                    String messageKey = first.asString();
+                    return translations.getOrDefault(messageKey, messageKey);
+                };
+                case "TargetType" -> ProxyObject.fromMap(Map.of(
+                    "SPRITE", "sprite", "STAGE", "stage"));
+                case "translate" -> new TranslateBridge();
+                case "translator" -> (ProxyExecutable) arguments -> {
+                    if (arguments.length > 0 && arguments[0].hasMembers()) {
+                        for (String locale : arguments[0].getMemberKeys()) {
+                            Value table = arguments[0].getMember(locale);
+                            if (table != null && table.hasMembers()) {
+                                for (String messageKey : table.getMemberKeys()) {
+                                    translations.put(messageKey, table.getMember(messageKey).asString());
+                                }
+                            }
+                        }
+                    }
+                    return null;
+                };
+                case "vm" -> new RuntimeBridge();
                 default -> null;
             };
         }
 
         @Override
         public Object getMemberKeys() {
-            return new String[] {"extensions", "BlockType", "ArgumentType", "Cast"};
+            return new String[] {"extensions", "BlockType", "ArgumentType", "TargetType", "Cast", "translate", "translator", "vm", "runtime", "getFormatMessage"};
         }
 
         @Override
         public boolean hasMember(String key) {
             return switch (key) {
-                case "extensions", "BlockType", "ArgumentType", "Cast" -> true;
+                case "extensions", "BlockType", "ArgumentType", "TargetType", "Cast", "translate", "translator", "vm", "runtime", "getFormatMessage" -> true;
                 default -> false;
             };
         }
@@ -132,6 +643,27 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         @Override
         public boolean removeMember(String key) {
             return false;
+        }
+
+        /** GraalJS 对宿主对象的方法调用（如 Scratch.translate("...")）走这里转发成员。 */
+        public Object invokeMember(String name, Object... arguments) {
+            Object member = getMember(name);
+            if (member instanceof ProxyExecutable executable) {
+                Value[] values = new Value[arguments.length];
+                for (int i = 0; i < arguments.length; i++) values[i] = Value.asValue(arguments[i]);
+                return executable.execute(values);
+            }
+            if (member != null) {
+                try {
+                    java.lang.reflect.Method invoke = member.getClass().getMethod("invokeMember", String.class, Object[].class);
+                    return invoke.invoke(member, name, arguments);
+                } catch (NoSuchMethodException ignored) {
+                } catch (ReflectiveOperationException error) {
+                    if (error.getCause() instanceof RuntimeException runtimeError) throw runtimeError;
+                    throw new RuntimeException(error);
+                }
+            }
+            return member;
         }
     }
 
@@ -166,7 +698,7 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
             return false;
         }
 
-        private void doRegister(Object instance) {
+        void doRegister(Object instance) {
             Value instanceValue = context.asValue(instance);
             Value info = instanceValue.getMember("getInfo").execute();
             if (info == null || !info.hasMembers()) return;
@@ -202,6 +734,92 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 System.err.println("DBG-JS registered " + sb3Opcode + " reporter=" + reporter
                     + " canExecute=" + (method != null && method.canExecute()));
             }
+        }
+    }
+
+    /**
+     * Scratch.translate：直接调用即翻译（tw 语义支持 message 对象）；
+     * setup(locales) 装载扩展自带的翻译表（Gandi 扩展普遍用它做多语言）。
+     */
+    public final class TranslateBridge implements ProxyObject, ProxyExecutable {
+        @Override
+        public Object execute(Value... arguments) {
+            return translate(arguments);
+        }
+
+        private Object translate(Value[] arguments) {
+            if (arguments.length == 0) return "";
+            Value first = arguments[0];
+            // tw 语义三种形态：字符串、{message}、{id, default}（也可只有 {id}）。
+            if (first.hasMembers() && first.hasMember("id")) {
+                String id = first.getMember("id").asString();
+                Object mapped = translations.get(id);
+                if (mapped != null) return mapped;
+                if (first.hasMember("default")) return first.getMember("default").asString();
+                return id;
+            }
+            if (first.hasMembers() && first.hasMember("message")) {
+                String message = first.getMember("message").asString();
+                Object mapped = translations.get(message);
+                return mapped != null ? mapped : message;
+            }
+            String message = first.asString();
+            Object mapped = translations.get(message);
+            return mapped != null ? mapped : message;
+        }
+
+        @Override
+        public Object getMember(String key) {
+            if ("setup".equals(key)) {
+                return (ProxyExecutable) arguments -> {
+                    if (arguments.length > 0 && arguments[0].hasMembers()) {
+                        for (String locale : arguments[0].getMemberKeys()) {
+                            Value table = arguments[0].getMember(locale);
+                            if (table != null && table.hasMembers()) {
+                                for (String messageKey : table.getMemberKeys()) {
+                                    translations.put(messageKey, table.getMember(messageKey).asString());
+                                }
+                            }
+                        }
+                    }
+                    return null;
+                };
+            }
+            return null;
+        }
+
+        @Override
+        public Object getMemberKeys() {
+            return new String[] {"setup"};
+        }
+
+        @Override
+        public boolean hasMember(String key) {
+            return key.equals("setup");
+        }
+
+        @Override
+        public void putMember(String key, Value value) {
+        }
+
+        @Override
+        public boolean removeMember(String key) {
+            return false;
+        }
+
+        public Object invokeMember(String name, Object... arguments) {
+            if ("translate".equals(name)) {
+                Value[] values = new Value[arguments.length];
+                for (int i = 0; i < arguments.length; i++) values[i] = Value.asValue(arguments[i]);
+                return translate(values);
+            }
+            Object member = getMember(name);
+            if (member instanceof ProxyExecutable executable) {
+                Value[] values = new Value[arguments.length];
+                for (int i = 0; i < arguments.length; i++) values[i] = Value.asValue(arguments[i]);
+                return executable.execute(values);
+            }
+            return member;
         }
     }
 

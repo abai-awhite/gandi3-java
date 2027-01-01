@@ -65,8 +65,8 @@ public final class Vm {
         new java.util.IdentityHashMap<>();
     /** 音频设备：headless 环境降级为 no-op。 */
     final SoundPlayer soundPlayer;
-    /** 作品携带的 JS 扩展运行时；无扩展时为 null。 */
-    JsExtensionRuntime extensionsJs;
+    /** 作品携带的 JS 扩展运行时列表（SB3 内嵌 + --extensions 目录）。 */
+    final List<JsExtensionRuntime> jsRuntimes = new ArrayList<>();
 
     /** 颜色碰撞的舞台像素探针（渲染层注入；headless 为 null 时颜色碰撞恒 false）。 */
     public void setColorProbe(ScratchGeometry.RectProbe probe) {
@@ -221,13 +221,7 @@ public final class Vm {
         new GandiTilemapExtension().register(extensions);
         if (!project.extensionSources.isEmpty()) {
             // 作品携带的 JS 扩展（extension.js）：GraalJS 直接执行，无需移植。
-            JsExtensionRuntime jsRuntime = new JsExtensionRuntime(this, project.extensionSources);
-            if (!jsRuntime.isEmpty()) {
-                jsRuntime.register(extensions);
-                extensionsJs = jsRuntime;
-            } else {
-                jsRuntime.close();
-            }
+            loadJsSources(project.extensionSources);
         }
         setFramerate(project.framerate);
         setTurboMode(project.turbo);
@@ -256,6 +250,30 @@ public final class Vm {
 
     public void setInterpolation(boolean interpolationEnabled) {
         this.interpolationEnabled = interpolationEnabled;
+    }
+
+    /** 注册一批 JS 扩展源码（id → JS 文本）；空扩展自动关闭。 */
+    public void loadJsSources(java.util.Map<String, String> sources) {
+        JsExtensionRuntime jsRuntime = new JsExtensionRuntime(this, sources);
+        if (!jsRuntime.isEmpty()) {
+            jsRuntime.register(extensions);
+            jsRuntimes.add(jsRuntime);
+        } else {
+            jsRuntime.close();
+        }
+    }
+
+    /** 从目录加载 .js 扩展（Gandi 扩展库源码缓存等），含子目录。 */
+    public void loadJsExtensionDirectory(java.nio.file.Path directory) throws java.io.IOException {
+        java.util.Map<String, String> sources = JsExtensionRuntime.sourcesFromDirectory(directory);
+        loadJsSources(sources);
+    }
+
+    /** 停止全部线程（Gandi runtime.stopAll / control_stop all 的运行时入口）。 */
+    public void stopAllThreads() {
+        for (ThreadState thread : threads) {
+            thread.stopped = true;
+        }
     }
 
     /** 对齐 Gandi tw-interpolate.setupInitialState：逻辑步开始前记录各角色帧初状态。 */
@@ -573,7 +591,7 @@ public final class Vm {
         return null;
     }
 
-    private void startHats(String opcode, String value) {
+    void startHats(String opcode, String value) {
         startHats(opcode, value, null, false);
     }
 
@@ -613,6 +631,9 @@ public final class Vm {
     }
 
     public void step(float delta) {
+        for (JsExtensionRuntime jsRuntime : jsRuntimes) {
+            jsRuntime.fireTimers();
+        }
         if (!Float.isFinite(delta) || delta < 0) {
             throw new IllegalArgumentException("delta must be finite and non-negative");
         }
