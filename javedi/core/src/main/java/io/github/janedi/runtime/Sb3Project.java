@@ -105,6 +105,13 @@ public final class Sb3Project {
             if (extensionUrls != null && extensionUrls.isObject()) {
                 for (JsonValue url : extensionUrls) {
                     String source = decodeExtensionSource(url.asString());
+                    if (source.isBlank()) source = builtinEngineSource(url.asString());
+                    else if (source.startsWith("/engine/") || source.startsWith("https://tauri.localhost/engine/")) {
+                        // 引擎路径不是 JS 源码：改用内置的同名引擎扩展源码。
+                        String builtin = builtinEngineSource(source);
+                        if (!builtin.isBlank()) source = builtin;
+                        else source = "";
+                    }
                     if (!source.isBlank()) {
                         project.extensionSources.put(url.name, source);
                     }
@@ -153,6 +160,79 @@ public final class Sb3Project {
     }
 
     /** 解码 data URL（base64 或百分号编码）或裸 JS 文本。 */
+    /**
+     * Gandi 内置引擎扩展路径（如 /engine/gandi-lighting.js）映射到随 jar 打包的官方引擎源码。
+     * 不是路径时返回空串。
+     */
+    public static String builtinEngineSource(String raw) {
+        if (raw == null) return "";
+        String value = raw.trim();
+        if (!value.contains("/engine/")) return "";
+        for (String name : new String[] {"gandi-lighting.js", "gandi-particles.js", "gandi-physics.js"}) {
+            if (!value.contains(name)) continue;
+            try (InputStream stream = Sb3Project.class.getResourceAsStream("/gandi/engine/" + name)) {
+                if (stream == null) return "";
+                String real = new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+                return engineStub(name, real);
+            } catch (java.io.IOException error) {
+                return "";
+            }
+        }
+        return "";
+    }
+
+    /**
+     * Gandi 引擎扩展（光照/物理/粒子）依赖 Gandi WebGL 渲染管线，javedi 尚无对应实现。
+     * 从真实源码提取 extensionId 与全部块 opcode，生成等价的 no-op 桩扩展：
+     * 保留块注册（不报 unsupported、积木可执行），避免把引擎路径当 JS 源码解析报错。
+     */
+    private static String engineStub(String name, String realSource) {
+        java.util.regex.Matcher idMatcher = java.util.regex.Pattern
+            .compile("EXTENSION_ID\\s*=\\s*\"([^\"]+)\"").matcher(realSource);
+        String id = idMatcher.find() ? idMatcher.group(1)
+            : name.replace(".js", "").replace("gandi-", "gandi");
+        java.util.Set<String> reporters = new java.util.LinkedHashSet<>();
+        java.util.Set<String> booleans = new java.util.LinkedHashSet<>();
+        java.util.Set<String> commands = new java.util.LinkedHashSet<>();
+        java.util.regex.Matcher blockMatcher = java.util.regex.Pattern
+            .compile("\\b(cmd|wait|rep|boo)\\(\\s*\"([^\"]+)\"").matcher(realSource);
+        while (blockMatcher.find()) {
+            String kind = blockMatcher.group(1);
+            String opcode = blockMatcher.group(2);
+            if (kind.equals("rep")) reporters.add(opcode);
+            else if (kind.equals("boo")) booleans.add(opcode);
+            else commands.add(opcode);
+        }
+        java.util.regex.Matcher literal = java.util.regex.Pattern
+            .compile("opcode:\s*\"([^\"]+)\"").matcher(realSource);
+        while (literal.find()) commands.add(literal.group(1));
+        if (commands.isEmpty() && reporters.isEmpty() && booleans.isEmpty()) return "";
+        StringBuilder js = new StringBuilder();
+        js.append("(() => { const ID = ").append(jsonString(id)).append("; ");
+        js.append("const blocks = []; ");
+        js.append("for (const op of ").append(jsonArray(commands)).append(") blocks.push({opcode: op, blockType: 'command', text: op, arguments: {}}); ");
+        js.append("for (const op of ").append(jsonArray(reporters)).append(") blocks.push({opcode: op, blockType: 'reporter', text: op, arguments: {}, disableMonitor: true}); ");
+        js.append("for (const op of ").append(jsonArray(booleans)).append(") blocks.push({opcode: op, blockType: 'Boolean', text: op, arguments: {}, disableMonitor: true}); ");
+        js.append("class Stub { getInfo() { return {id: ID, name: ID, blocks}; } } ");
+        js.append("Scratch.extensions.register(new Stub()); })();");
+        return js.toString();
+    }
+
+    private static String jsonString(String value) {
+        return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+    }
+
+    private static String jsonArray(java.util.Collection<String> values) {
+        StringBuilder sb = new StringBuilder("[");
+        boolean first = true;
+        for (String value : values) {
+            if (!first) sb.append(',');
+            sb.append(jsonString(value));
+            first = false;
+        }
+        return sb.append(']').toString();
+    }
+
     private static String decodeExtensionSource(String raw) {
         if (raw == null) return "";
         String value = raw.trim();

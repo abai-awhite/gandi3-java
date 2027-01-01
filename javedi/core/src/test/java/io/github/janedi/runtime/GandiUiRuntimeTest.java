@@ -60,6 +60,39 @@ class GandiUiRuntimeTest {
         assertFalse(ui.active());
     }
 
+    @Test
+    void gandiLightingEngineExtensionLoads() throws Exception {
+        Path source = Path.of("sourse/gandi3-main/packages/editor/public/engine/gandi-lighting.js");
+        if (!java.nio.file.Files.isRegularFile(source)) return;
+        String real = java.nio.file.Files.readString(source);
+        String stub = Sb3Project.builtinEngineSource("/engine/gandi-lighting.js");
+        assertFalse(stub.isBlank(), "引擎路径映射到桩源码");
+        assertTrue(stub.contains("switchLight"), "桩包含代表性 opcode");
+        assertTrue(real.length() > 1000, "真实引擎源码存在（供将来接入）");
+        Vm vm = new Vm(load(zip("""
+            {"targets":[{"isStage":true,"name":"Stage","blocks":{}},
+             {"name":"s","isStage":false,"visible":true,"blocks":{}}]}
+            """)));
+        int before = vm.extensions().opcodes().size();
+        vm.loadJsSources(java.util.Map.of("gandiLighting", stub));
+        int after = vm.extensions().opcodes().size();
+        assertTrue(after - before >= 30, "gandi lighting 注册全部积木");
+    }
+
+    private static java.io.ByteArrayOutputStream zip(String json) throws Exception {
+        var out = new java.io.ByteArrayOutputStream();
+        try (var zipOut = new java.util.zip.ZipOutputStream(out)) {
+            zipOut.putNextEntry(new java.util.zip.ZipEntry("project.json"));
+            zipOut.write(json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            zipOut.closeEntry();
+        }
+        return out;
+    }
+
+    private static Sb3Project load(java.io.ByteArrayOutputStream out) throws Exception {
+        return Sb3Project.load(new java.io.ByteArrayInputStream(out.toByteArray()));
+    }
+
     private static GandiUiRuntime.Node findButton(GandiUiRuntime.Node node, GandiUiRuntime.Node found) {
         if (found != null) return found;
         if ("button".equals(node.kind)) {

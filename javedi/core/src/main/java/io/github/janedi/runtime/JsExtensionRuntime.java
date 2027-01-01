@@ -42,6 +42,8 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
     private final Map<String, Object> translations = new HashMap<>();
     private final Value bindings;
     private final RuntimeBridge runtimeBridge = new RuntimeBridge();
+    /** runtime.targets 的纯 JS 快照缓存（供 Gandi 引擎扩展用 WeakMap 绑定）。 */
+    private final Map<Sb3Project.Target, Value> jsTargets = new java.util.IdentityHashMap<>();
 
     private record JsBlock(Value instance, Value method, boolean reporter) { }
 
@@ -61,18 +63,16 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 context.eval("js", entry.getValue());
             } catch (RuntimeException error) {
                 System.err.println("JS 扩展 " + entry.getKey() + " 加载失败: " + error.getMessage());
-                error.printStackTrace();
             }
             // Gandi 格式（globalThis.tempExt = {Extension: class, info: ...}）：实例化并注册。
             Value tempExt = bindings.getMember("tempExt");
             if (tempExt != null && tempExt.hasMembers() && tempExt.hasMember("Extension")) {
                 try {
                     // Gandi tempExt.Extension 构造签名 constructor(runtime)：传入 runtime 桥。
-                    Value instance = tempExt.getMember("Extension").newInstance(runtimeBridge);
+                    Value instance = tempExt.getMember("Extension").newInstance(bindings.getMember("runtime"));
                     extensionsRegister(instance);
                 } catch (RuntimeException error) {
                     System.err.println("JS 扩展 " + entry.getKey() + " tempExt 注册失败: " + error.getMessage());
-                    error.printStackTrace();
                 }
                 context.eval("js", "delete globalThis.tempExt");
             }
@@ -167,6 +167,37 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
 
         // 浏览器全局别名：Gandi/tw 扩展的标准 wrapper 是 (function (Scratch) {...})(window.Scratch || ...)。
         context.eval("js", """
+            // Gandi 引擎扩展会在 runtime 上用 Object.defineProperty 挂 Symbol 键；
+            // Java ProxyObject 不支持，故用 JS Proxy 包一层（属性读写转发 __javediRuntimeBackend）。
+            const __backend = globalThis.runtime;
+            if (__backend) {
+              globalThis.__javediRuntimeBackend = __backend;
+              globalThis.runtime = new Proxy({}, {
+                get: (t, k) => (k in t ? t[k] : (typeof k === 'symbol' ? undefined : __backend[k])),
+                set: (t, k, v) => {
+                  t[k] = v;
+                  if (typeof k !== 'symbol') __backend[k] = v;
+                  return true;
+                },
+                has: (t, k) => (k in t) || (typeof k !== 'symbol' && k in __backend),
+                deleteProperty: (t, k) => {
+                  delete t[k];
+                  if (typeof k !== 'symbol') delete __backend[k];
+                  return true;
+                },
+              });
+            }
+            globalThis.__javediMakeTarget = (snapshot, backend) => new Proxy(snapshot, {
+                get: (t, k) => {
+                  if (k in t) return t[k];
+                  if (typeof k === 'symbol') return undefined;
+                  try {
+                    const v = backend[k];
+                    return typeof v === 'function' ? v.bind(backend) : v;
+                  } catch { return undefined; }
+                },
+                has: (t, k) => (k in t) || (typeof k !== 'symbol' && k in backend),
+            });
             globalThis.window = globalThis;
             globalThis.self = globalThis;
             globalThis.addEventListener = () => {};
@@ -516,8 +547,8 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
             Object custom = written.get(key);
             if (custom != null) return custom;
             Object direct = switch (key) {
-                case "runtime" -> this;
-                case "vm" -> this;
+                case "runtime" -> bindings.getMember("runtime");
+                case "vm" -> bindings.getMember("runtime");
                 case "renderer" -> bindings.getMember("__javediRenderer");
                 case "Blockly" -> bindings.getMember("Blockly");
                 case "scratchBlocks" -> bindings.getMember("Blockly");
@@ -706,10 +737,11 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         private Value targetArray() {
             Value array = context.eval("js", "[]");
             for (Sb3Project.Target candidate : vm.project.targets) {
-                array.invokeMember("push", new TargetProxy(candidate));
+                array.invokeMember("push", jsTarget(candidate));
             }
             return array;
         }
+
 
         @Override
         public Object getMemberKeys() {
@@ -757,6 +789,34 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         }
     }
 
+
+    /** 纯 JS 对象快照（WeakMap 可用的键），按 target 稳定缓存。 */
+    private Value jsTarget(Sb3Project.Target target) {
+        return jsTargets.computeIfAbsent(target, t -> {
+            Value obj = context.eval("js", "({})");
+            obj.putMember("id", t.id);
+            obj.putMember("name", t.name);
+            obj.putMember("isStage", t.isStage);
+            obj.putMember("currentCostume", t.currentCostume);
+            obj.putMember("x", (double) t.x);
+            obj.putMember("y", (double) t.y);
+            obj.putMember("size", (double) t.size);
+            obj.putMember("direction", (double) t.direction);
+            obj.putMember("visible", t.visible);
+            Value costumes = context.eval("js", "[]");
+            for (Sb3Project.Costume costume : t.costumes) {
+                Value cv = context.eval("js", "({})");
+                cv.putMember("name", costume.name);
+                cv.putMember("assetId", costume.md5ext);
+                costumes.invokeMember("push", cv);
+            }
+            Value sprite = context.eval("js", "({})");
+            sprite.putMember("costumes", costumes);
+            obj.putMember("sprite", sprite);
+            Value make = bindings.getMember("__javediMakeTarget");
+            return make != null ? make.execute(obj, new TargetProxy(t)) : obj;
+        });
+    }
     /** 直接注册一个扩展实例（tempExt 流程用）。 */
     private void extensionsRegister(Object instance) {
         new ExtensionsBridge().doRegister(instance);
@@ -1182,7 +1242,7 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         @Override
         public Object getMember(String key) {
             return switch (key) {
-                case "target" -> new TargetProxy(context.target());
+                case "target" -> jsTarget(context.target());
                 case "stackFrame" -> ProxyObject.fromMap(stackFrame);
                 case "runtime" -> new RuntimeProxy();
                 case "yield" -> (ProxyExecutable) arguments -> {
