@@ -94,6 +94,9 @@ class GandiExtensionLibraryTest {
         assertTrue(blockCounts.getOrDefault("wtkzq/complex/Complex.js", 0) >= 11, "Complex");
         assertTrue(blockCounts.getOrDefault("PortFromTurboWarp/stretch.js", 0) > 0, "stretch");
         assertTrue(blockCounts.getOrDefault("PortFromTurboWarp/Vadik1/clippingblending.js", 0) > 0, "clippingblending");
+        assertTrue(blockCounts.getOrDefault("Arkos/moreDataTypes/moreDataTypes.js", 0) > 0, "moreDataTypes");
+        assertTrue(blockCounts.getOrDefault("wit_cat/Interpreter/Interpreter.js", 0) > 0, "Interpreter");
+        assertTrue(blockCounts.getOrDefault("FurryR/lpp.js", 0) > 0, "lpp");
     }
 
     /** 代表性积木执行：var-and-list 的列表操作与 regexp 的匹配。 */

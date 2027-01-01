@@ -51,12 +51,17 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         bindings = context.getBindings("js");
         bindings.putMember("Scratch", new ScratchBridge());
         bindings.putMember("runtime", runtimeBridge);
+        bindings.putMember("consoleLog", (ProxyExecutable) arguments -> {
+            System.err.println("[JS console] " + (arguments.length > 0 ? arguments[0] : ""));
+            return null;
+        });
         installGlobals();
         for (Map.Entry<String, String> entry : sources.entrySet()) {
             try {
                 context.eval("js", entry.getValue());
             } catch (RuntimeException error) {
                 System.err.println("JS 扩展 " + entry.getKey() + " 加载失败: " + error.getMessage());
+                error.printStackTrace();
             }
             // Gandi 格式（globalThis.tempExt = {Extension: class, info: ...}）：实例化并注册。
             Value tempExt = bindings.getMember("tempExt");
@@ -67,6 +72,7 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                     extensionsRegister(instance);
                 } catch (RuntimeException error) {
                     System.err.println("JS 扩展 " + entry.getKey() + " tempExt 注册失败: " + error.getMessage());
+                    error.printStackTrace();
                 }
                 context.eval("js", "delete globalThis.tempExt");
             }
@@ -138,11 +144,7 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
             System.err.println("[扩展提示] " + (arguments.length > 0 ? arguments[0].asString() : ""));
             return null;
         });
-        bindings.putMember("console", ProxyObject.fromMap(Map.of(
-            "log", (ProxyExecutable) arguments -> { logArgs("log", arguments); return null; },
-            "warn", (ProxyExecutable) arguments -> { logArgs("warn", arguments); return null; },
-            "error", (ProxyExecutable) arguments -> { logArgs("error", arguments); return null; },
-            "info", (ProxyExecutable) arguments -> { logArgs("info", arguments); return null; })));
+
         // 浏览器全局别名：Gandi/tw 扩展的标准 wrapper 是 (function (Scratch) {...})(window.Scratch || ...)。
         context.eval("js", """
             globalThis.window = globalThis;
@@ -255,6 +257,45 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
             globalThis.matchMedia = () => ({matches: false, addListener: () => {}, removeListener: () => {}});
             globalThis.history = {pushState: () => {}, replaceState: () => {}};
             globalThis.getComputedStyle = () => ({getPropertyValue: () => ''});
+            globalThis.console = new Proxy({}, {get: (t, k) => (t[k] !== undefined ? t[k] : (...a) => { consoleLog(k, a); })});
+            // Gandi 编辑器全局 Blockly：动态块（use-expandable-blocks）会 extends Blockly.FieldImage。
+            const __field = class { constructor() {} getValue() { return ''; } setValue() {} };
+            globalThis.Blockly = globalThis.Blockly || {
+                FieldImage: __field, FieldTextInput: __field, FieldDropdown: __field,
+                FieldColour: __field, FieldNumber: __field, FieldLabel: __field,
+                FieldCheckbox: __field, FieldVariable: __field, FieldAngle: __field,
+                FieldNote: __field, FieldMatrix: __field, FieldBitmap: __field,
+                Blockly: {}, Blocks: {}, WidgetDiv: {hide: () => {}},
+                ScratchMsgs: {locales: {en: {}, zh: {}, 'zh-cn': {}}},
+            };
+            globalThis.ScratchBlocks = globalThis.ScratchBlocks || globalThis.Blockly;
+            // runtime.renderer 桩：扩展在加载期读 renderer.canvas / renderer.exports.twgl.m4。
+            const __unit4 = () => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+            const __twglM4 = new Proxy({}, {get: (t, k) => t[k] !== undefined ? t[k] : (...a) => __unit4()});
+            const __glStub = new Proxy({}, {
+                get: (t, k) => {
+                    if (k === 'getParameter') return () => 4096;
+                    if (k === 'getExtension') return () => null;
+                    if (k === 'getShaderPrecisionFormat') return () => ({precision: 23, rangeMin: 127, rangeMax: 127});
+                    if (k === 'getSupportedExtensions') return () => [];
+                    if (k in t) return t[k];
+                    return typeof k === 'symbol' ? undefined : () => null;
+                },
+            });
+            const __rendererBase = {
+                canvas: __stubElement(),
+                exports: {twgl: new Proxy({m4: __twglM4}, {
+                    get: (t, k) => k in t ? t[k] : (typeof k === 'symbol' ? undefined : () => null),
+                })},
+                _allDrawables: [],
+                _allSkins: [],
+                _gl: __glStub,
+                gl: __glStub,
+                dirty: false,
+            };
+            globalThis.__javediRenderer = new Proxy(__rendererBase, {
+                get: (t, k) => k in t ? t[k] : (typeof k === 'symbol' ? undefined : (...a) => null),
+            });
         """);
     }
 
@@ -301,7 +342,11 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         StringBuilder builder = new StringBuilder("[JS ").append(level).append("] ");
         for (Value argument : arguments) {
             if (builder.length() > 0) builder.append(' ');
-            builder.append(argument == null ? "undefined" : argument.as(Object.class));
+            try {
+                builder.append(argument == null ? "undefined" : argument.as(Object.class));
+            } catch (RuntimeException error) {
+                builder.append(argument);
+            }
         }
         System.err.println(builder);
     }
@@ -440,9 +485,12 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         public Object getMember(String key) {
             Object custom = written.get(key);
             if (custom != null) return custom;
-            return switch (key) {
+            Object direct = switch (key) {
                 case "runtime" -> this;
                 case "vm" -> this;
+                case "renderer" -> bindings.getMember("__javediRenderer");
+                case "Blockly" -> bindings.getMember("Blockly");
+                case "scratchBlocks" -> bindings.getMember("Blockly");
                 case "_events" -> eventsStub();
                 case "stageWidth" -> vm.project.stageWidth;
                 case "stageHeight" -> vm.project.stageHeight;
@@ -577,19 +625,29 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 case "getMonitorState", "requestUpdateMonitor", "requestTargetsUpdate",
                      "requestRemoveMonitor", "resetAllCaches", "visualReport",
                      "requestRemoveMonitor1" -> (ProxyExecutable) arguments -> null;
-                default -> null;
+                // 兜底：未知成员给可调用、可写属性的桩（扩展常劫持 runtime 的任意方法）。
+                default -> new WritableMethod(arguments -> null);
             };
+            return wrapMethod(direct);
         }
 
-        /** 扩展从 _events 劫持 vm/ScratchBlocks：QUESTION 与 EXTENSION_ADDED 两个事件槽的桩。 */
+        private Object wrapMethod(Object member) {
+            if (member instanceof ProxyExecutable executable && !(member instanceof WritableMethod)) {
+                return new WritableMethod(executable);
+            }
+            return member;
+        }
+
+        /** 扩展从 _events 劫持 vm/ScratchBlocks：条目是带 props 的可调用函数桩。 */
         private Value eventsStub() {
-            Value events = context.eval("js", "({QUESTION: [{}], EXTENSION_ADDED: [{}]})");
-            Value questionProps = context.eval("js", "({})");
+            // hijack(fn) 会调用 fn() 并从返回值取 .props：fn 必须返回带 props 的对象。
+            Value events = context.eval("js",
+                "(() => { const mk = p => { const f = () => ({props: f.props}); f.props = p; return f; }; "
+                + "return {QUESTION: [mk({})], EXTENSION_ADDED: [mk({})]}; })()");
+            Value questionProps = events.getMember("QUESTION").getArrayElement(0).getMember("props");
             questionProps.putMember("vm", this);
-            events.getMember("QUESTION").getArrayElement(0).putMember("props", questionProps);
-            Value addedProps = context.eval("js", "({})");
-            addedProps.putMember("ScratchBlocks", this);
-            events.getMember("EXTENSION_ADDED").getArrayElement(0).putMember("props", addedProps);
+            Value addedProps = events.getMember("EXTENSION_ADDED").getArrayElement(0).getMember("props");
+            addedProps.putMember("ScratchBlocks", bindings.getMember("Blockly"));
             return events;
         }
 
@@ -677,10 +735,14 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         public Object getMember(String key) {
             return switch (key) {
                 case "extensions" -> new ExtensionsBridge();
-                case "BlockType" -> ProxyObject.fromMap(Map.of(
-                    "COMMAND", "command", "REPORTER", "reporter", "BOOLEAN", "boolean",
-                    "CONDITIONAL", "conditional", "HAT", "hat", "BUTTON", "button",
-                    "LABEL", "label"));
+                case "BlockType" -> ProxyObject.fromMap(Map.ofEntries(
+                    Map.entry("COMMAND", "command"), Map.entry("REPORTER", "reporter"),
+                    Map.entry("BOOLEAN", "boolean"), Map.entry("CONDITIONAL", "conditional"),
+                    Map.entry("HAT", "hat"), Map.entry("BUTTON", "button"),
+                    Map.entry("LABEL", "label"),
+                    Map.entry("FieldImage", "field_image"), Map.entry("FieldText", "field_text"),
+                    Map.entry("FieldDropdown", "field_dropdown"), Map.entry("FieldColour", "field_colour"),
+                    Map.entry("FieldNumber", "field_number")));
                 case "ArgumentType" -> ProxyObject.fromMap(Map.ofEntries(
                     Map.entry("ANGLE", "angle"), Map.entry("BOOLEAN", "boolean"),
                     Map.entry("COLOR", "color"), Map.entry("NUMBER", "number"),
@@ -762,19 +824,20 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 };
                 case "vm" -> runtimeBridge;
                 case "runtime" -> runtimeBridge;
+                case "Blockly" -> bindings.getMember("Blockly");
                 default -> null;
             };
         }
 
         @Override
         public Object getMemberKeys() {
-            return new String[] {"extensions", "BlockType", "ArgumentType", "TargetType", "Cast", "translate", "translator", "vm", "runtime", "getFormatMessage"};
+            return new String[] {"extensions", "BlockType", "ArgumentType", "TargetType", "Cast", "translate", "translator", "vm", "runtime", "getFormatMessage", "Blockly"};
         }
 
         @Override
         public boolean hasMember(String key) {
             return switch (key) {
-                case "extensions", "BlockType", "ArgumentType", "TargetType", "Cast", "translate", "translator", "vm", "runtime", "getFormatMessage" -> true;
+                case "extensions", "BlockType", "ArgumentType", "TargetType", "Cast", "translate", "translator", "vm", "runtime", "getFormatMessage", "Blockly" -> true;
                 default -> false;
             };
         }
@@ -969,6 +1032,46 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 return executable.execute(values);
             }
             return member;
+        }
+    }
+
+    /** 可写属性的方法包装：扩展劫持 runtime 方法时会往函数上挂属性（origFun.id = ...）。 */
+    public static final class WritableMethod implements ProxyExecutable, ProxyObject {
+        private final ProxyExecutable impl;
+        private final Map<String, Object> props = new HashMap<>();
+
+        public WritableMethod(ProxyExecutable impl) {
+            this.impl = impl;
+        }
+
+        @Override
+        public Object execute(Value... arguments) {
+            return impl.execute(arguments);
+        }
+
+        @Override
+        public Object getMember(String key) {
+            return props.get(key);
+        }
+
+        @Override
+        public Object getMemberKeys() {
+            return props.keySet().toArray(new String[0]);
+        }
+
+        @Override
+        public boolean hasMember(String key) {
+            return props.containsKey(key);
+        }
+
+        @Override
+        public void putMember(String key, Value value) {
+            props.put(key, value);
+        }
+
+        @Override
+        public boolean removeMember(String key) {
+            return props.remove(key) != null;
         }
     }
 
