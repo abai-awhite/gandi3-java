@@ -50,7 +50,7 @@ public final class GandiUiRuntime {
 
     private final List<Node> roots = new ArrayList<>();
     private final Map<String, Node> byName = new HashMap<>();
-    private final Map<String, Node> byId = new HashMap<>();
+    private final Map<String, Node> byId = new LinkedHashMap<>();
     private final Map<String, BufferedImage> artworkCache = new HashMap<>();
     private String rootId = "";
     private Node ref;
@@ -128,7 +128,9 @@ public final class GandiUiRuntime {
                 if (!node.name.isEmpty()) byName.put(node.name, node);
             }
             for (Node node : byId.values()) {
-                Node p = node.parent.isEmpty() ? null : byId.get(node.parent);
+                // parent 引用是节点名（如 "操作0"），兼容按 id 兜底。
+                Node p = node.parent.isEmpty() ? null
+                    : (byName.get(node.parent) != null ? byName.get(node.parent) : byId.get(node.parent));
                 if (p != null) {
                     node.parentNode = p;
                     p.children.add(node);
