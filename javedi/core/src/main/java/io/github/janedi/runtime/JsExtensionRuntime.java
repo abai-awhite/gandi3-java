@@ -76,6 +76,26 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 }
                 context.eval("js", "delete globalThis.tempExt");
             }
+            // ESM 扩展的 export default class（esbuild --global-name=__javediDefaultExport 打包形态）：
+            // new Class(runtime) 后注册，与 tempExt 流程一致。
+            Value defaultExport = bindings.getMember("__javediDefaultExport");
+            if (defaultExport != null && defaultExport.hasMembers()
+                && defaultExport.hasMember("__esModule") && defaultExport.hasMember("default")) {
+                // esbuild 的 __toCommonJS 包装：真正的导出在 .default。
+                defaultExport = defaultExport.getMember("default");
+            }
+            if (defaultExport != null) {
+                try {
+                    // export default 可能是类（new Class(runtime)）也可能是已实例化对象。
+                    Value instance = defaultExport.canInstantiate() ? defaultExport.newInstance(runtimeBridge) : defaultExport;
+                    if (instance != null && instance.hasMembers() && instance.hasMember("getInfo")) {
+                        extensionsRegister(instance);
+                    }
+                } catch (RuntimeException error) {
+                    System.err.println("JS 扩展 " + entry.getKey() + " default export 注册失败: " + error.getMessage());
+                }
+                context.eval("js", "delete globalThis.__javediDefaultExport");
+            }
         }
     }
 
@@ -285,7 +305,16 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
             const __rendererBase = {
                 canvas: __stubElement(),
                 exports: {twgl: new Proxy({m4: __twglM4}, {
-                    get: (t, k) => k in t ? t[k] : (typeof k === 'symbol' ? undefined : () => null),
+                    get: (t, k) => {
+                        if (k in t) return t[k];
+                        if (typeof k === 'symbol') return undefined;
+                        if (k === 'createProgramInfo') return () => ({program: {}, uniformSetters: {}, attribSetters: {}, attribLocations: {}, uniformLocations: {}});
+                        if (k === 'createBufferInfoFromArrays') return () => ({attribs: {}, numElements: 0});
+                        if (k === 'createTexture') return () => ({});
+                        if (k === 'createBuffer') return () => ({});
+                        if (k === 'setUniforms' || k === 'setBuffersAndAttributes' || k === 'drawBufferInfo' || k === 'resizeCanvas') return () => {};
+                        return () => ({});
+                    },
                 })},
                 _allDrawables: [],
                 _allSkins: [],
@@ -480,6 +509,7 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
      */
     public final class RuntimeBridge implements ProxyObject {
         private final Map<String, Object> written = new HashMap<>();
+        private final Map<String, WritableMethod> defaults = new HashMap<>();
 
         @Override
         public Object getMember(String key) {
@@ -547,8 +577,9 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                     Value first = arguments[0];
                     if (first.hasMembers()) {
                         // Gandi/tw 翻译表对象：{zh-cn: {...}, en: {...}} 或 {id, default} / {ID, default} 单条。
-                        if (first.hasMember("ID") && !first.hasMember("id")) {
-                            String id = first.getMember("ID").asString();
+                        if ((first.hasMember("ID") || first.hasMember("newid")) && !first.hasMember("id")) {
+                            String id = first.hasMember("ID") ? first.getMember("ID").asString()
+                                : first.getMember("newid").asString();
                             Object mapped = translations.get(id);
                             if (mapped != null) return mapped;
                             return first.hasMember("default") ? first.getMember("default").asString() : id;
@@ -574,7 +605,8 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                                 return (ProxyExecutable) args -> {
                                     if (args.length == 0) return "";
                                     String messageKey = args[0].hasMembers()
-                                        ? (args[0].hasMember("ID") ? args[0].getMember("ID").asString()
+                                        ? ((args[0].hasMember("ID") || args[0].hasMember("newid"))
+                                           ? (args[0].hasMember("ID") ? args[0].getMember("ID").asString() : args[0].getMember("newid").asString())
                                            : args[0].hasMember("id") ? args[0].getMember("id").asString()
                                            : args[0].asString())
                                         : args[0].asString();
@@ -625,8 +657,9 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                 case "getMonitorState", "requestUpdateMonitor", "requestTargetsUpdate",
                      "requestRemoveMonitor", "resetAllCaches", "visualReport",
                      "requestRemoveMonitor1" -> (ProxyExecutable) arguments -> null;
-                // 兜底：未知成员给可调用、可写属性的桩（扩展常劫持 runtime 的任意方法）。
-                default -> new WritableMethod(arguments -> null);
+                // 兜底：未知成员给可调用、可写属性的桩（扩展常劫持 runtime 的任意方法）；
+                // 按 key 缓存保证同一成员多次读取拿到同一对象（DollyPro dollyProOrigFun 等）。
+                default -> defaults.computeIfAbsent(key, k -> new WritableMethod(arguments -> null));
             };
             return wrapMethod(direct);
         }
@@ -762,8 +795,9 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                     Value first = arguments[0];
                     if (first.hasMembers()) {
                         // Gandi/tw 翻译表对象：{zh-cn: {...}, en: {...}} 或 {id, default} / {ID, default} 单条。
-                        if (first.hasMember("ID") && !first.hasMember("id")) {
-                            String id = first.getMember("ID").asString();
+                        if ((first.hasMember("ID") || first.hasMember("newid")) && !first.hasMember("id")) {
+                            String id = first.hasMember("ID") ? first.getMember("ID").asString()
+                                : first.getMember("newid").asString();
                             Object mapped = translations.get(id);
                             if (mapped != null) return mapped;
                             return first.hasMember("default") ? first.getMember("default").asString() : id;
@@ -789,7 +823,8 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                                 return (ProxyExecutable) args -> {
                                     if (args.length == 0) return "";
                                     String messageKey = args[0].hasMembers()
-                                        ? (args[0].hasMember("ID") ? args[0].getMember("ID").asString()
+                                        ? ((args[0].hasMember("ID") || args[0].hasMember("newid"))
+                                           ? (args[0].hasMember("ID") ? args[0].getMember("ID").asString() : args[0].getMember("newid").asString())
                                            : args[0].hasMember("id") ? args[0].getMember("id").asString()
                                            : args[0].asString())
                                         : args[0].asString();
@@ -957,8 +992,9 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
             if (arguments.length == 0) return "";
             Value first = arguments[0];
             // tw 语义三种形态：字符串、{message}、{id/ID, default}（也可只有 {id}）。
-            if (first.hasMembers() && first.hasMember("ID") && !first.hasMember("id")) {
-                String id = first.getMember("ID").asString();
+            if (first.hasMembers() && (first.hasMember("ID") || first.hasMember("newid")) && !first.hasMember("id")) {
+                String id = first.hasMember("ID") ? first.getMember("ID").asString()
+                    : first.getMember("newid").asString();
                 Object mapped = translations.get(id);
                 if (mapped != null) return mapped;
                 return first.hasMember("default") ? first.getMember("default").asString() : id;

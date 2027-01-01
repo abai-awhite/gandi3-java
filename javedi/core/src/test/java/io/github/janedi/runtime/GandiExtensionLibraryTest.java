@@ -97,6 +97,14 @@ class GandiExtensionLibraryTest {
         assertTrue(blockCounts.getOrDefault("Arkos/moreDataTypes/moreDataTypes.js", 0) > 0, "moreDataTypes");
         assertTrue(blockCounts.getOrDefault("wit_cat/Interpreter/Interpreter.js", 0) > 0, "Interpreter");
         assertTrue(blockCounts.getOrDefault("FurryR/lpp.js", 0) > 0, "lpp");
+        assertTrue(blockCounts.getOrDefault("Nights/tilemap/tilemap.js", 0) > 0, "tilemap");
+        assertTrue(blockCounts.getOrDefault("YUEN/FeishuExtension/src/extension.js", 0) > 0, "Feishu");
+        assertTrue(blockCounts.getOrDefault("kukemc/I18n/extension.js", 0) > 0, "I18n");
+        assertTrue(blockCounts.getOrDefault("kukemc/WebHook/extension.js", 0) > 0, "WebHook");
+        assertTrue(blockCounts.getOrDefault("wit_cat/Zip/extension.js", 0) > 0, "Zip");
+        assertEquals(sources.size(), blockCounts.size(), "全部扩展都被加载");
+        long registered = blockCounts.values().stream().filter(count -> count > 0).count();
+        assertEquals(40, registered, "40/40 扩展注册成功");
     }
 
     /** 代表性积木执行：var-and-list 的列表操作与 regexp 的匹配。 */
