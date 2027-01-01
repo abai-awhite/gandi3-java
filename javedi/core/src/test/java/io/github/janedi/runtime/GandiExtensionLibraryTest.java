@@ -15,21 +15,35 @@ class GandiExtensionLibraryTest {
     @TempDir
     Path tempDir;
 
-    /** 定位扩展库源码目录：gradle 工作目录可能是 core/，向上找一层。 */
+    /** 定位扩展库源码目录：gradle 工作目录可能是 core/，向上找一层。优先构建产物目录。 */
     private static Path locateLibrary() {
+        Path built = Path.of("extensions-built");
+        if (Files.isDirectory(built)) return built;
+        Path builtParent = Path.of(System.getProperty("user.dir")).resolveSibling("extensions-built");
+        if (Files.isDirectory(builtParent)) return builtParent;
         Path dir = Path.of("extensions-library");
         if (Files.isDirectory(dir)) return dir;
         return Path.of(System.getProperty("user.dir")).resolveSibling("extensions-library");
     }
 
-    /** 从 extensions-library 逐个加载，记录块注册数；失败扩展计入清单。 */
+    /** 源码目录（未构建的 ESM 会失败但记录在案；IIFE 与 tempExt 源码直接可加载）。 */
+    private static Path locateSourceLibrary() {
+        Path dir = Path.of("extensions-library");
+        if (Files.isDirectory(dir)) return dir;
+        return Path.of(System.getProperty("user.dir")).resolveSibling("extensions-library");
+    }
+
+    /** 从 extensions-built + extensions-library 逐个加载，记录块注册数；失败扩展计入清单。 */
     @Test
     void libraryExtensionsLoadAndRegisterBlocks() throws Exception {
         Path library = locateLibrary();
         if (!Files.isDirectory(library)) {
             return; // 目录缺失时跳过（打包环境）
         }
-        Map<String, String> sources = JsExtensionRuntime.sourcesFromDirectory(library);
+        Map<String, String> sources = new java.util.TreeMap<>(
+            JsExtensionRuntime.sourcesFromDirectory(locateSourceLibrary()));
+        // 构建产物覆盖同名源码（同一路径只加载一份）。
+        sources.putAll(JsExtensionRuntime.sourcesFromDirectory(library));
         assertFalse(sources.isEmpty(), "扩展库源码非空");
         Map<String, Integer> blockCounts = new LinkedHashMap<>();
         Map<String, String> failures = new LinkedHashMap<>();
@@ -73,6 +87,13 @@ class GandiExtensionLibraryTest {
         assertTrue(blockCounts.getOrDefault("DilemmaGX/3DMath/Three.js", 0) >= 60, "Three");
         assertTrue(blockCounts.getOrDefault("Fath/Turbowarp/BigInt.js", 0) >= 20, "BigInt");
         assertTrue(blockCounts.getOrDefault("SimonShiki/scopeVar.js", 0) >= 8, "scopeVar");
+        assertTrue(blockCounts.getOrDefault("Arkos/arkosExtension.js", 0) >= 69, "arkosExtension");
+        assertTrue(blockCounts.getOrDefault("wit_cat/File_Helper/File_Helper.js", 0) >= 28, "File_Helper");
+        assertTrue(blockCounts.getOrDefault("wit_cat/BBcode/index.js", 0) >= 30, "BBcode");
+        assertTrue(blockCounts.getOrDefault("wit_cat/MarkDown/index.js", 0) >= 25, "MarkDown");
+        assertTrue(blockCounts.getOrDefault("wtkzq/complex/Complex.js", 0) >= 11, "Complex");
+        assertTrue(blockCounts.getOrDefault("PortFromTurboWarp/stretch.js", 0) > 0, "stretch");
+        assertTrue(blockCounts.getOrDefault("PortFromTurboWarp/Vadik1/clippingblending.js", 0) > 0, "clippingblending");
     }
 
     /** 代表性积木执行：var-and-list 的列表操作与 regexp 的匹配。 */

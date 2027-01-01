@@ -148,16 +148,85 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
             globalThis.window = globalThis;
             globalThis.self = globalThis;
             globalThis.addEventListener = () => {};
+            if (typeof globalThis.URL === 'undefined') {
+                globalThis.URL = class URL {
+                    constructor(input, base) {
+                        const raw = String(input ?? '');
+                        try {
+                            const parsed = new globalThis.URL.__Base(raw, base);
+                            this.href = parsed.href; this.protocol = parsed.protocol;
+                            this.host = parsed.host; this.hostname = parsed.hostname;
+                            this.port = parsed.port; this.pathname = parsed.pathname;
+                            this.search = parsed.search; this.hash = parsed.hash;
+                            this.origin = parsed.origin; this.searchParams = parsed.searchParams;
+                        } catch (e) {
+                            this.href = raw; this.protocol = ''; this.host = '';
+                            this.hostname = ''; this.port = ''; this.pathname = raw;
+                            this.search = ''; this.hash = ''; this.origin = '';
+                            this.searchParams = new globalThis.URLSearchParams('');
+                        }
+                    }
+                    toString() { return this.href; }
+                    static revokeObjectURL() {}
+                    static createObjectURL() { return 'blob:javedi'; }
+                };
+                globalThis.URL.__Base = globalThis.URL;
+                globalThis.URLSearchParams = class URLSearchParams {
+                    constructor(init) { this.__m = new Map(); if (init) String(init).replace(/^[?]/, '').split('&').forEach(kv => { const i = kv.indexOf('='); if (i > 0) this.__m.set(kv.slice(0, i), decodeURIComponent(kv.slice(i + 1))); }); }
+                    get(k) { return this.__m.has(k) ? this.__m.get(k) : null; }
+                    set(k, v) { this.__m.set(k, String(v)); }
+                    has(k) { return this.__m.has(k); }
+                    append(k, v) { this.__m.set(k, String(v)); }
+                    delete(k) { this.__m.delete(k); }
+                    forEach(fn) { this.__m.forEach((v, k) => fn(v, k)); }
+                    toString() { return Array.from(this.__m).map(([k, v]) => k + '=' + encodeURIComponent(v)).join('&'); }
+                };
+            }
+            globalThis.atob = s => Buffer.from(String(s), 'base64').toString('binary');
+            globalThis.btoa = s => Buffer.from(String(s), 'binary').toString('base64');
             globalThis.removeEventListener = () => {};
             globalThis.dispatchEvent = () => true;
             globalThis.top = globalThis;
             globalThis.navigator = {userAgent: 'javedi', platform: 'java', maxTouchPoints: 0};
             globalThis.location = {href: '', protocol: 'file:', host: ''};
+            const __makeStyle = () => ({
+                setProperty: () => {}, removeProperty: () => {}, getPropertyValue: () => '',
+                getPropertyPriority: () => '',
+            });
+            const __make2d = () => {
+                const ctx = {
+                    canvas: {width: 480, height: 360},
+                    fillStyle: '#000', strokeStyle: '#000', lineWidth: 1, font: '10px sans-serif',
+                    globalAlpha: 1, globalCompositeOperation: 'source-over', imageSmoothingEnabled: true,
+                    save: () => {}, restore: () => {}, scale: () => {}, rotate: () => {},
+                    translate: () => {}, transform: () => {}, setTransform: () => {}, resetTransform: () => {},
+                    clearRect: () => {}, fillRect: () => {}, strokeRect: () => {},
+                    fillText: () => {}, strokeText: () => {}, drawImage: () => {},
+                    beginPath: () => {}, closePath: () => {}, moveTo: () => {}, lineTo: () => {},
+                    arc: () => {}, rect: () => {}, fill: () => {}, stroke: () => {}, clip: () => {},
+                    createLinearGradient: () => ({addColorStop: () => {}}),
+                    measureText: text => ({width: String(text ?? '').length * 7}),
+                    getLineDash: () => [], setLineDash: () => {},
+                    putImageData: () => {},
+                    getImageData: (x, y, w, h) => ({width: w, height: h, data: new Uint8ClampedArray(Math.max(0, w) * Math.max(0, h) * 4)}),
+                    createImageData: (w, h) => ({width: w, height: h, data: new Uint8ClampedArray(Math.max(0, w) * Math.max(0, h) * 4)}),
+                };
+                return ctx;
+            };
             const __stubElement = () => ({
-                style: {}, children: [], classList: {add: () => {}, remove: () => {}},
+                style: __makeStyle(), children: [], classList: {add: () => {}, remove: () => {}},
                 setAttribute: () => {}, appendChild: () => {}, addEventListener: () => {},
-                removeEventListener: () => {}, remove: () => {}, getContext: () => null,
+                removeEventListener: () => {}, remove: () => {},
+                getContext: kind => {
+                    if (kind === '2d') return __make2d();
+                    if (typeof kind === 'string' && kind.indexOf('webgl') >= 0) {
+                        return new Proxy({canvas: {width: 480, height: 360}},
+                            {get: (t, k) => t[k] !== undefined ? t[k] : (() => null)});
+                    }
+                    return null;
+                },
                 textContent: '', innerHTML: '', width: 0, height: 0,
+                getBoundingClientRect: () => ({x: 0, y: 0, width: 480, height: 360, top: 0, left: 0, right: 480, bottom: 360}),
             });
             globalThis.document = {
                 createElement: tag => __stubElement(),
@@ -429,7 +498,13 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                     if (arguments.length == 0 || arguments[0] == null) return "";
                     Value first = arguments[0];
                     if (first.hasMembers()) {
-                        // Gandi/tw 翻译表对象：{zh-cn: {...}, en: {...}} 或 {id, default} 单条。
+                        // Gandi/tw 翻译表对象：{zh-cn: {...}, en: {...}} 或 {id, default} / {ID, default} 单条。
+                        if (first.hasMember("ID") && !first.hasMember("id")) {
+                            String id = first.getMember("ID").asString();
+                            Object mapped = translations.get(id);
+                            if (mapped != null) return mapped;
+                            return first.hasMember("default") ? first.getMember("default").asString() : id;
+                        }
                         if (first.hasMember("id")) {
                             String id = first.getMember("id").asString();
                             Object mapped = translations.get(id);
@@ -450,8 +525,11 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                             if (table != null && table.hasMembers() && !table.getMemberKeys().isEmpty()) {
                                 return (ProxyExecutable) args -> {
                                     if (args.length == 0) return "";
-                                    String messageKey = args[0].hasMembers() && args[0].hasMember("id")
-                                        ? args[0].getMember("id").asString() : args[0].asString();
+                                    String messageKey = args[0].hasMembers()
+                                        ? (args[0].hasMember("ID") ? args[0].getMember("ID").asString()
+                                           : args[0].hasMember("id") ? args[0].getMember("id").asString()
+                                           : args[0].asString())
+                                        : args[0].asString();
                                     if (table.hasMember(messageKey)) return table.getMember(messageKey).asString();
                                     if (args[0].hasMembers() && args[0].hasMember("default")) {
                                         return args[0].getMember("default").asString();
@@ -465,6 +543,7 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                     String messageKey = first.asString();
                     return translations.getOrDefault(messageKey, messageKey);
                 };
+                case "addListener", "removeListener" -> (ProxyExecutable) arguments -> null;
                 case "on" -> (ProxyExecutable) arguments -> {
                     if (arguments.length > 1) {
                         String event = arguments[0].asString();
@@ -502,15 +581,16 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
             };
         }
 
-        /** lpp 等扩展从 _events["QUESTION"] 劫持 vm 实例：提供带 props.vm 的桩。 */
+        /** 扩展从 _events 劫持 vm/ScratchBlocks：QUESTION 与 EXTENSION_ADDED 两个事件槽的桩。 */
         private Value eventsStub() {
-            Value array = context.eval("js", "[{}]");
-            Value item = array.getArrayElement(0);
-            Value props = context.eval("js", "{}");
-            props.putMember("vm", this);
-            props.putMember("ScratchBlocks", this);
-            item.putMember("props", props);
-            return array;
+            Value events = context.eval("js", "({QUESTION: [{}], EXTENSION_ADDED: [{}]})");
+            Value questionProps = context.eval("js", "({})");
+            questionProps.putMember("vm", this);
+            events.getMember("QUESTION").getArrayElement(0).putMember("props", questionProps);
+            Value addedProps = context.eval("js", "({})");
+            addedProps.putMember("ScratchBlocks", this);
+            events.getMember("EXTENSION_ADDED").getArrayElement(0).putMember("props", addedProps);
+            return events;
         }
 
         private Value startHats(Value[] arguments) {
@@ -619,7 +699,13 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                     if (arguments.length == 0 || arguments[0] == null) return "";
                     Value first = arguments[0];
                     if (first.hasMembers()) {
-                        // Gandi/tw 翻译表对象：{zh-cn: {...}, en: {...}} 或 {id, default} 单条。
+                        // Gandi/tw 翻译表对象：{zh-cn: {...}, en: {...}} 或 {id, default} / {ID, default} 单条。
+                        if (first.hasMember("ID") && !first.hasMember("id")) {
+                            String id = first.getMember("ID").asString();
+                            Object mapped = translations.get(id);
+                            if (mapped != null) return mapped;
+                            return first.hasMember("default") ? first.getMember("default").asString() : id;
+                        }
                         if (first.hasMember("id")) {
                             String id = first.getMember("id").asString();
                             Object mapped = translations.get(id);
@@ -640,8 +726,11 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                             if (table != null && table.hasMembers() && !table.getMemberKeys().isEmpty()) {
                                 return (ProxyExecutable) args -> {
                                     if (args.length == 0) return "";
-                                    String messageKey = args[0].hasMembers() && args[0].hasMember("id")
-                                        ? args[0].getMember("id").asString() : args[0].asString();
+                                    String messageKey = args[0].hasMembers()
+                                        ? (args[0].hasMember("ID") ? args[0].getMember("ID").asString()
+                                           : args[0].hasMember("id") ? args[0].getMember("id").asString()
+                                           : args[0].asString())
+                                        : args[0].asString();
                                     if (table.hasMember(messageKey)) return table.getMember(messageKey).asString();
                                     if (args[0].hasMembers() && args[0].hasMember("default")) {
                                         return args[0].getMember("default").asString();
@@ -672,6 +761,7 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
                     return null;
                 };
                 case "vm" -> runtimeBridge;
+                case "runtime" -> runtimeBridge;
                 default -> null;
             };
         }
@@ -803,7 +893,13 @@ public final class JsExtensionRuntime implements BlockExtension, Closeable {
         private Object translate(Value[] arguments) {
             if (arguments.length == 0) return "";
             Value first = arguments[0];
-            // tw 语义三种形态：字符串、{message}、{id, default}（也可只有 {id}）。
+            // tw 语义三种形态：字符串、{message}、{id/ID, default}（也可只有 {id}）。
+            if (first.hasMembers() && first.hasMember("ID") && !first.hasMember("id")) {
+                String id = first.getMember("ID").asString();
+                Object mapped = translations.get(id);
+                if (mapped != null) return mapped;
+                return first.hasMember("default") ? first.getMember("default").asString() : id;
+            }
             if (first.hasMembers() && first.hasMember("id")) {
                 String id = first.getMember("id").asString();
                 Object mapped = translations.get(id);
